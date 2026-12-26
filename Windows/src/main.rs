@@ -17,6 +17,7 @@ use windows_sys::{
 };
 mod interaction;
 use interaction::*;
+mod editor;
 mod frame;
 use frame::*;
 fn wide(s: &str) -> Vec<u16> {
@@ -760,6 +761,10 @@ unsafe fn run() {
             let multiple = app.cards.len() > 1;
             let c = &mut app.cards[i];
             match msg {
+                WM_LBUTTONDBLCLK => {
+                    down = None;
+                    action = 21;
+                }
                 WM_LBUTTONDOWN => {
                     SetCapture(h);
                     down = Some((h, p, Instant::now()));
@@ -826,6 +831,9 @@ unsafe fn run() {
                         owner,
                         &[
                             (12, "复制图片"),
+                            (21, "标注…"),
+                            (22, "识别文字并复制"),
+                            (23, "与另一张对照"),
                             (20, "LocalSend 选择设备…"),
                             (13, "预览 / 返回"),
                             (14, "钉图 / 取消钉图"),
@@ -949,6 +957,53 @@ unsafe fn run() {
                 }
             }
             11 | 15 => app.batch(idx, action == 15),
+            21 | 23 => {
+                let i = idx.unwrap();
+                let other = if action == 23 {
+                    app.cards
+                        .iter()
+                        .enumerate()
+                        .find(|(j, _)| *j != i)
+                        .map(|(_, c)| &c.f)
+                } else {
+                    None
+                };
+                if action == 23 && other.is_none() {
+                    warn("请先截取两张图片");
+                    continue;
+                }
+                for c in &app.cards {
+                    ShowWindow(c.h, SW_HIDE);
+                }
+                if let Some(f) = editor::open(&app.cards[i].f, other, false) {
+                    let path = app.root.join(format!("BetterShot-{}.png", millis()));
+                    if f.save(&path).is_ok() {
+                        let c = &mut app.cards[i];
+                        if !c.saved {
+                            let _ = fs::remove_file(&c.path);
+                        }
+                        c.saved = false;
+                        c.path = path;
+                        c.f = f;
+                        app.refresh();
+                    } else {
+                        warn("标注写入失败");
+                    }
+                }
+            }
+            22 => match editor::recognize(&app.cards[idx.unwrap()].f) {
+                Ok(s) if !s.trim().is_empty() => {
+                    editor::text_clipboard(owner, &s);
+                    MessageBoxW(
+                        owner,
+                        wide(&s).as_ptr(),
+                        w!("BetterShot · OCR"),
+                        MB_OK | MB_TOPMOST,
+                    );
+                }
+                Ok(_) => warn("未识别到文字"),
+                Err(e) => warn(&format!("OCR 失败，请检查 Windows 语言包。{e}")),
+            },
             12 => app.cards[idx.unwrap()].f.copy(owner),
             13 => {
                 let c = &mut app.cards[idx.unwrap()];
@@ -977,6 +1032,7 @@ unsafe fn smoke(a: &mut App) {
     let (crop, _) = select(true).unwrap();
     assert_eq!((crop.w, crop.h), (100, 60));
     drop(crop);
+    editor::check();
     a.dest = a.root.join("saved");
     let fg = GetForegroundWindow();
     a.add(sample(), cursor());
