@@ -368,6 +368,7 @@ struct Card {
     share: bool,
     angle: f32,
     compact: bool,
+    front: bool,
     shift: (i32, i32),
     surface: Option<compositor::Surface>,
 }
@@ -399,11 +400,12 @@ impl Card {
             share: false,
             angle: 0.,
             compact: false,
+            front: false,
             shift: (0, 0),
             surface: None,
         }
     }
-    unsafe fn paint(&mut self, badge: usize) {
+    unsafe fn paint(&mut self, badge: usize, page: usize) {
         let mut r = zeroed();
         GetClientRect(self.h, &mut r);
         let (w, h) = (r.right, r.bottom);
@@ -432,9 +434,15 @@ impl Card {
         }
         if self.compact && badge > 0 {
             let d = (22 * GetDpiForWindow(self.h).max(96) / 96) as i32;
-            let b = rect(w - d - 1, 1, d, d);
+            let caption = if page == 0 {
+                badge.to_string()
+            } else {
+                format!("{}/{}", page + 1, badge)
+            };
+            let width = d.max((caption.len() as i32 + 1) * d / 3).min(w - 2);
+            let b = rect(w - width - 1, 1, width, d);
             pill(mem, b, 0xff7a00);
-            label(mem, b, &badge.to_string(), 0xffffff);
+            label(mem, b, &caption, 0xffffff);
         } else if !self.compact && WindowFromPoint(cursor()) == self.h {
             pill(mem, rect(4, 4, 24, 24), 0xffffff);
             label(mem, rect(4, 4, 24, 24), "×", 0x333333);
@@ -545,6 +553,7 @@ struct App {
     hidden: bool,
     g: Gestures,
     offset: usize,
+    page: usize,
 }
 impl App {
     unsafe fn add(&mut self, f: Frame, p: POINT) {
@@ -558,6 +567,7 @@ impl App {
         }
         self.anchor = p;
         self.offset = 0;
+        self.page = 0;
         self.cards.insert(0, Card::new(f, path, p));
         if !self.hidden {
             self.g.transit = None;
@@ -574,11 +584,54 @@ impl App {
             return;
         }
         self.hidden = false;
+        self.page = 0;
+        self.offset = 0;
         self.g.manual(false);
         for mut c in self.closed.drain(..) {
             c.zoom = false;
             c.slide = false;
             self.cards.insert(0, c);
+        }
+        self.refresh();
+    }
+    unsafe fn drag_latest(&mut self, h: HWND) {
+        if let Some(latest) = self
+            .cards
+            .iter()
+            .find(|c| !c.pin && c.closing.is_none())
+            .map(|c| c.path.clone())
+        {
+            self.page = 0;
+            self.g.manual(true);
+            self.tick();
+            self.refresh();
+            if drag(h, &latest).is_err() {
+                warn("无法开始文件拖放");
+            }
+        }
+    }
+    unsafe fn flip(&mut self, up: bool) {
+        let stack: Vec<_> = self.cards.iter().filter(|c| !c.pin).map(|c| c.h).collect();
+        let n = stack.len();
+        if n < 2 || self.cards.iter().any(|c| c.closing.is_some()) {
+            return;
+        }
+        self.page = if up {
+            (self.page + n - 1) % n
+        } else {
+            (self.page + 1) % n
+        };
+        self.g.manual(true);
+        for j in (0..n.min(3)).rev() {
+            SetWindowPos(
+                stack[(self.page + j) % n],
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
         }
         self.refresh();
     }
@@ -608,6 +661,7 @@ impl App {
             SetLayeredWindowAttributes(c.h, 0, 255, LWA_ALPHA);
         }
         self.offset = 0;
+        self.page = 0;
         self.refresh();
     }
     unsafe fn capture(&mut self) {
@@ -652,12 +706,24 @@ impl App {
             let mut bounds: RECT = zeroed();
             GetWindowRect(c.h, &mut bounds);
             let scale = GetDpiForWindow(c.h).max(96) as f32 / 96.;
-            let j = n;
+            let j = if !self.expanded && !c.pin {
+                (n + count - self.page % count) % count
+            } else {
+                n
+            };
             if !c.pin {
                 n += 1;
             }
             let compact = !self.expanded && !c.pin;
             c.compact = compact;
+            let front = compact && j == 0;
+            if front && !c.front {
+                top = c.h;
+            }
+            if front != c.front {
+                InvalidateRect(c.h, std::ptr::null(), 0);
+            }
+            c.front = front;
             let mut visible = c.pin || if compact { j < 3 } else { j >= self.offset };
             let mut k = (220. * scale / c.f.w.max(c.f.h) as f32).min(1.);
             if c.zoom {
@@ -822,7 +888,7 @@ impl App {
                         DeleteObject(round);
                     }
 
-                    c.paint(if j == 0 && !self.expanded { count } else { 0 });
+                    c.paint(if j == 0 && !self.expanded { count } else { 0 }, self.page);
                 }
             }
         }
@@ -873,6 +939,7 @@ impl App {
             }
         }
         self.offset = 0;
+        self.page = 0;
     }
 }
 fn pin_size(f: &Frame, r: RECT) -> (i32, i32) {
@@ -981,6 +1048,7 @@ unsafe fn run() {
         hidden: false,
         g: Gestures::new(opts),
         offset: 0,
+        page: 0,
     };
 
     let mut tray: NOTIFYICONDATAW = zeroed();
@@ -1027,7 +1095,8 @@ unsafe fn run() {
     let mut click: Option<Instant> = None;
     let mut flick = false;
     let mut moved = false;
-    let mut last: Option<(Instant, Vec<u8>)> = None;
+    let mut pending: Option<ClipRequest> = None;
+    let mut recent = Recent::default();
     while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
         let h = m.hwnd;
         let msg = m.message;
@@ -1051,12 +1120,38 @@ unsafe fn run() {
         };
         let idx = app.cards.iter().position(|c| c.h == h);
         let mut action = 0;
-        if msg == WM_TIMER {
-            if last
-                .as_ref()
-                .is_some_and(|(t, _)| t.elapsed().as_secs() > 2)
-            {
-                last = None;
+        if msg == WM_CLIPBOARDUPDATE + 100 {
+            let next = GetClipboardSequenceNumber();
+            if next == seq {
+                continue;
+            }
+            seq = next;
+            pending = if app.g.opts & GAME == 0 {
+                ClipRequest::new(next, p)
+            } else {
+                None
+            };
+        }
+        if msg == WM_TIMER || msg == WM_CLIPBOARDUPDATE + 100 {
+            if let Some(request) = pending.take() {
+                if app.g.opts & GAME == 0
+                    && request.valid(
+                        GetClipboardSequenceNumber(),
+                        GetClipboardOwner(),
+                        Instant::now(),
+                    )
+                {
+                    if let Some(f) = request.read() {
+                        if recent.accept(&f, Instant::now()) {
+                            app.add(f, request.point);
+                        }
+                    } else {
+                        pending = Some(request);
+                    }
+                }
+            }
+            if msg != WM_TIMER {
+                continue;
             }
             if app.cards.is_empty() {
                 click = None;
@@ -1090,6 +1185,7 @@ unsafe fn run() {
                 app.g.manual(app.expanded);
                 app.expanded = !app.expanded;
                 app.offset = 0;
+                app.page = 0;
                 app.refresh();
             }
             if !test && app.gestures(down.is_some() || click.is_some()) {
@@ -1097,6 +1193,15 @@ unsafe fn run() {
             }
             app.tick();
             if let Some((h, _, t)) = down {
+                if !moved
+                    && !app.expanded
+                    && app.page != 0
+                    && t.elapsed().as_millis() >= 300
+                    && app.cards.iter().any(|c| c.h == h && !c.pin)
+                {
+                    app.page = 0;
+                    app.refresh();
+                }
                 if !moved && t.elapsed().as_millis() <= 520 {
                     InvalidateRect(h, std::ptr::null(), 0);
                 }
@@ -1106,9 +1211,7 @@ unsafe fn run() {
                         ReleaseCapture();
                         down = None;
                         InvalidateRect(h, std::ptr::null(), 0);
-                        if drag(h, &c.path).is_err() {
-                            warn("无法开始文件拖放");
-                        }
+                        app.drag_latest(h);
                     }
                 }
                 if !moved && app.expanded && t.elapsed().as_millis() >= 500 {
@@ -1122,29 +1225,15 @@ unsafe fn run() {
         }
         if msg == PAINT {
             if let Some(i) = idx {
-                let badge =
-                    if !app.cards[i].pin && app.cards[..i].iter().all(|c| c.pin) && !app.expanded {
-                        app.cards.iter().filter(|c| !c.pin).count()
-                    } else {
-                        0
-                    };
-                app.cards[i].paint(badge);
-            }
-            continue;
-        }
-        if msg == WM_CLIPBOARDUPDATE + 100 {
-            let next = GetClipboardSequenceNumber();
-            if seq != next && app.g.opts & GAME == 0 {
-                seq = next;
-                if let Some(f) = clipboard() {
-                    if last
-                        .as_ref()
-                        .is_none_or(|(t, d)| t.elapsed().as_secs() > 2 || d != &f.data)
-                    {
-                        last = Some((Instant::now(), f.data.clone()));
-                        app.add(f, p);
-                    }
-                }
+                let badge = if !app.cards[i].pin
+                    && app.cards[..i].iter().filter(|c| !c.pin).count() == app.page
+                    && !app.expanded
+                {
+                    app.cards.iter().filter(|c| !c.pin).count()
+                } else {
+                    0
+                };
+                app.cards[i].paint(badge, app.page);
             }
             continue;
         }
@@ -1245,7 +1334,9 @@ unsafe fn run() {
                             ReleaseCapture();
                             down = None;
                             c.zoom = false;
-                            if drag(h, &c.path).is_err() {
+                            if stacked {
+                                app.drag_latest(h);
+                            } else if drag(h, &c.path).is_err() {
                                 warn("无法开始文件拖放");
                             }
                         }
@@ -1346,6 +1437,8 @@ unsafe fn run() {
                             c.alpha.saturating_sub(16).max(48)
                         };
                         SetLayeredWindowAttributes(h, 0, c.alpha, LWA_ALPHA);
+                    } else if stacked && down.is_none() {
+                        app.flip(up);
                     } else if app.expanded && !c.pin {
                         app.offset = if up {
                             app.offset.saturating_sub(1)
@@ -1423,6 +1516,8 @@ unsafe fn run() {
                         app.g.manual(false);
                     }
                     if bit == GAME {
+                        pending = None;
+                        seq = GetClipboardSequenceNumber();
                         if app.g.opts & GAME != 0 {
                             UnregisterHotKey(owner, 1);
                         } else if !hot(owner, key) {
@@ -1442,6 +1537,7 @@ unsafe fn run() {
                 app.g.manual(app.expanded);
                 app.expanded = !app.expanded;
                 app.offset = 0;
+                app.page = 0;
                 app.refresh();
             }
             8 => app.batch(None, false),
@@ -1602,6 +1698,19 @@ unsafe fn smoke(a: &mut App) {
     assert_eq!(lower.right - lower.left, (86. * dpi).round() as i32);
     assert_eq!(lower.bottom - lower.top, (66. * dpi).round() as i32);
     assert_eq!(lower.left - upper.left, (5. * dpi).round() as i32);
+    a.flip(false);
+    for _ in 0..30 {
+        a.tick();
+    }
+    assert_eq!(a.page, 1);
+    GetWindowRect(a.cards[1].h, &mut upper);
+    assert_eq!(upper.left, lower.left);
+    a.flip(false);
+    a.tick();
+    assert!(a.cards[0].front);
+    assert!(!a.cards[1].front);
+    assert_eq!(a.page, 0);
+    assert_eq!(a.cards[0].h, newest);
     a.expanded = true;
     for _ in 0..32 {
         a.tick();

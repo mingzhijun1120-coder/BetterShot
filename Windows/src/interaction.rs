@@ -177,6 +177,7 @@ impl App {
             if let Some(show) = g.hover_action(self.expanded, inside, pressed, now) {
                 self.expanded = show;
                 self.offset = 0;
+                self.page = 0;
                 self.refresh();
             }
         }

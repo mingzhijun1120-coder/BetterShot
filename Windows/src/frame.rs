@@ -124,42 +124,86 @@ impl Frame {
         GlobalFree(m);
     }
 }
-pub unsafe fn clipboard() -> Option<Frame> {
-    let mut pid = 0;
-    let owner = GetClipboardOwner();
-    if owner.is_null() {
-        return None;
+#[derive(Default)]
+pub struct Recent(Option<(Instant, u64)>);
+impl Recent {
+    pub fn accept(&mut self, f: &Frame, now: Instant) -> bool {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (f.w, f.h).hash(&mut h);
+        f.data.hash(&mut h);
+        let id = h.finish();
+        if self
+            .0
+            .is_some_and(|(t, key)| id == key && now.duration_since(t).as_millis() < 2000)
+        {
+            return false;
+        }
+        self.0 = Some((now, id));
+        true
     }
-    GetWindowThreadProcessId(owner, &mut pid);
-    let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-    if proc.is_null() {
-        return None;
+}
+// Retry only the original notification. Never consume a later copy as a delayed screenshot.
+pub struct ClipRequest {
+    seq: u32,
+    owner: HWND,
+    pid: u32,
+    started: Instant,
+    pub point: POINT,
+}
+impl ClipRequest {
+    pub fn valid(&self, seq: u32, owner: HWND, now: Instant) -> bool {
+        seq == self.seq && owner == self.owner && now.duration_since(self.started).as_millis() < 400
     }
-    let mut buf = [0u16; 1024];
-    let mut len = 1024;
-    let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
-    CloseHandle(proc);
-    if ok == 0
-        || !snipper(&String::from_utf16_lossy(&buf[..len as usize]))
-        || OpenClipboard(null_mut()) == 0
-    {
-        return None;
+    pub unsafe fn new(seq: u32, point: POINT) -> Option<Self> {
+        let mut pid = 0;
+        let owner = GetClipboardOwner();
+        if owner.is_null() {
+            return None;
+        }
+        GetWindowThreadProcessId(owner, &mut pid);
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = 1024;
+        let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(proc);
+        if ok == 0 || !snipper(&String::from_utf16_lossy(&buf[..len as usize])) {
+            return None;
+        }
+        Some(Self {
+            seq,
+            owner,
+            pid,
+            started: Instant::now(),
+            point,
+        })
     }
-    if GetClipboardOwner() != owner {
+    pub unsafe fn read(&self) -> Option<Frame> {
+        if OpenClipboard(null_mut()) == 0 {
+            return None;
+        }
+        let mut pid = 0;
+        let owner = GetClipboardOwner();
+        GetWindowThreadProcessId(owner, &mut pid);
+        if pid != self.pid || !self.valid(GetClipboardSequenceNumber(), owner, Instant::now()) {
+            CloseClipboard();
+            return None;
+        }
+        let b = GetClipboardData(2);
+        let mut bm: BITMAP = zeroed();
+        let f = if !b.is_null()
+            && GetObjectW(b, size_of::<BITMAP>() as _, (&mut bm as *mut BITMAP).cast()) != 0
+        {
+            Frame::grab(b, rect(0, 0, bm.bmWidth, bm.bmHeight))
+        } else {
+            None
+        };
         CloseClipboard();
-        return None;
+        f
     }
-    let b = GetClipboardData(2);
-    let mut bm: BITMAP = zeroed();
-    let f = if !b.is_null()
-        && GetObjectW(b, size_of::<BITMAP>() as _, (&mut bm as *mut BITMAP).cast()) != 0
-    {
-        Frame::grab(b, rect(0, 0, bm.bmWidth, bm.bmHeight))
-    } else {
-        None
-    };
-    CloseClipboard();
-    f
 }
 pub fn snipper(path: &str) -> bool {
     matches!(
@@ -189,4 +233,80 @@ pub unsafe fn drag(h: HWND, p: &Path) -> windows::core::Result<()> {
         DROPEFFECT_COPY,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clipboard_retries_are_scoped() {
+        let t = Instant::now();
+        let later = |ms| t + std::time::Duration::from_millis(ms);
+        let r = ClipRequest {
+            seq: 4,
+            owner: null_mut(),
+            pid: 1,
+            started: t,
+            point: POINT { x: 0, y: 0 },
+        };
+        assert!(r.valid(4, null_mut(), later(300)));
+        assert!(!r.valid(5, null_mut(), later(1)));
+        assert!(!r.valid(4, std::ptr::dangling_mut::<u8>().cast(), later(1)));
+        assert!(!r.valid(4, null_mut(), later(400)));
+        let mut recent = Recent::default();
+        let mut f = sample();
+        assert!(recent.accept(&f, t));
+        assert!(!recent.accept(&f, later(80)));
+        assert!(recent.accept(&f, later(2100)));
+        f.data[2] ^= 1;
+        assert!(recent.accept(&f, later(2200)));
+    }
+    #[test]
+    fn shell_folder_accepts_png_copy() {
+        use windows::Win32::{
+            Foundation::POINTL,
+            System::{
+                Ole::{IDropTarget, DROPEFFECT_COPY},
+                SystemServices::{MK_CONTROL, MK_LBUTTON},
+            },
+            UI::Shell::{BHID_SFUIObject, IShellItem, SHCreateItemFromParsingName},
+        };
+        unsafe {
+            assert!(OleInitialize(null_mut()) >= 0);
+            let root =
+                std::env::temp_dir().join(format!("bs-drop-{}-{}", std::process::id(), millis()));
+            fs::create_dir(&root).unwrap();
+            let dest = root.join("接收目录");
+            fs::create_dir(&dest).unwrap();
+            let name = "测试 Shot.png";
+            let file = root.join(name);
+            sample().save(&file).unwrap();
+            {
+                let obj = data_object(&file).unwrap();
+                let item: IShellItem = SHCreateItemFromParsingName(
+                    &windows::core::HSTRING::from(dest.as_os_str()),
+                    None,
+                )
+                .unwrap();
+                let target: IDropTarget = item.BindToHandler(None, &BHID_SFUIObject).unwrap();
+                let mut effect = DROPEFFECT_COPY;
+                target
+                    .DragEnter(
+                        &obj,
+                        MK_CONTROL | MK_LBUTTON,
+                        POINTL::default(),
+                        &mut effect,
+                    )
+                    .unwrap();
+                assert_eq!(effect, DROPEFFECT_COPY);
+                target
+                    .Drop(&obj, MK_CONTROL, POINTL::default(), &mut effect)
+                    .unwrap();
+                assert_eq!(effect, DROPEFFECT_COPY);
+                assert_eq!(fs::read(&file).unwrap(), fs::read(dest.join(name)).unwrap());
+            }
+            OleUninitialize();
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 }
