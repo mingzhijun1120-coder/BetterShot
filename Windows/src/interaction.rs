@@ -200,13 +200,6 @@ impl App {
         }
         false
     }
-    pub fn wobble(&self, h: HWND) -> f32 {
-        if self.g.hover == h && !self.g.moving && self.g.since.elapsed().as_millis() < 800 {
-            -0.025 * (self.g.since.elapsed().as_secs_f32() * std::f32::consts::TAU / 0.8).sin()
-        } else {
-            0.
-        }
-    }
     pub unsafe fn transit_target(&self) -> POINT {
         let mut id: NOTIFYICONIDENTIFIER = zeroed();
         id.cbSize = size_of::<NOTIFYICONIDENTIFIER>() as _;

@@ -86,6 +86,28 @@ impl Frame {
             SRCCOPY,
         );
     }
+    pub fn load_cache(path: &Path) -> Option<Self> {
+        let mut reader = png::Decoder::new(fs::File::open(path).ok()?)
+            .read_info()
+            .ok()?;
+        let info = reader.info();
+        if info.color_type != png::ColorType::Rgba
+            || info.bit_depth != png::BitDepth::Eight
+            || u64::from(info.width) * u64::from(info.height) > 100_000_000
+        {
+            return None;
+        }
+        let mut data = vec![0; reader.output_buffer_size()];
+        let frame = reader.next_frame(&mut data).ok()?;
+        for px in data.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        Some(Self {
+            w: frame.width as i32,
+            h: frame.height as i32,
+            data,
+        })
+    }
     pub fn save(&self, p: &Path) -> std::io::Result<()> {
         let file = fs::File::create_new(p)?;
         let mut enc = png::Encoder::new(&file, self.w as _, self.h as _);

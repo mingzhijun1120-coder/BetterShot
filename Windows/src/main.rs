@@ -19,6 +19,7 @@ mod interaction;
 use interaction::*;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU};
 mod compositor;
+use compositor::PAD;
 mod editor;
 mod frame;
 use frame::*;
@@ -112,6 +113,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
             SelectObject(dc, old);
             DeleteObject(font);
             1
+        }
+        WM_NCHITTEST if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYERED != 0 => {
+            let mut edges = zeroed();
+            GetWindowRect(h, &mut edges);
+            InflateRect(&mut edges, -PAD + 2, -PAD + 2);
+            if PtInRect(
+                &edges,
+                POINT {
+                    x: b as i16 as i32,
+                    y: (b >> 16) as i16 as i32,
+                },
+            ) != 0
+            {
+                HTCLIENT as _
+            } else {
+                HTTRANSPARENT as _
+            }
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as _,
         WM_PAINT => {
@@ -366,7 +384,8 @@ struct Card {
     pin: bool,
     zoom: bool,
     share: bool,
-    angle: f32,
+    motion: compositor::Motion,
+    opacity: u8,
     compact: bool,
     front: bool,
     shift: (i32, i32),
@@ -375,12 +394,6 @@ struct Card {
 impl Card {
     unsafe fn new(f: Frame, path: PathBuf, p: POINT) -> Self {
         let h = window(WS_EX_NOACTIVATE | WS_EX_LAYERED);
-        DwmSetWindowAttribute(
-            h,
-            DWMWA_WINDOW_CORNER_PREFERENCE as _,
-            (&2u32 as *const u32).cast(),
-            4,
-        );
         Self {
             h,
             f,
@@ -398,23 +411,42 @@ impl Card {
             pin: false,
             zoom: false,
             share: false,
-            angle: 0.,
+            motion: Default::default(),
+            opacity: 255,
             compact: false,
             front: false,
             shift: (0, 0),
             surface: None,
         }
     }
+    unsafe fn local(&self, p: &mut POINT) {
+        ScreenToClient(self.h, p);
+        let mut r = zeroed();
+        GetClientRect(self.h, &mut r);
+        let (x, y) = self.motion.local(
+            p.x as f32,
+            p.y as f32,
+            r.right - 2 * PAD,
+            r.bottom - 2 * PAD,
+        );
+        p.x = x.round() as i32;
+        p.y = y.round() as i32;
+    }
     unsafe fn paint(&mut self, badge: usize, page: usize) {
         let mut r = zeroed();
         GetClientRect(self.h, &mut r);
+        r.right -= 2 * PAD;
+        r.bottom -= 2 * PAD;
         let (w, h) = (r.right, r.bottom);
-        if w < 8 || h < 8 {
+        if w < 1 || h < 1 {
             return;
         }
-        let dc = GetDC(self.h);
-        let mem = CreateCompatibleDC(dc);
-        let bmp = CreateCompatibleBitmap(dc, w, h);
+        let mem = CreateCompatibleDC(null_mut());
+        let (bmp, bits) = compositor::dib(mem, w, h);
+        if bmp.is_null() {
+            DeleteDC(mem);
+            return;
+        }
         let old = SelectObject(mem, bmp);
         fill(mem, r, 0xfdfdfd);
         let k = ((w - 6) as f32 / self.f.w as f32).min((h - 6) as f32 / self.f.h as f32);
@@ -427,7 +459,7 @@ impl Card {
         if self
             .surface
             .as_ref()
-            .is_none_or(|s| s.draw(mem, r, dst, self.angle).is_err())
+            .is_none_or(|s| s.draw(mem, r, dst).is_err())
         {
             self.surface = None;
             self.f.draw(mem, dst);
@@ -447,7 +479,7 @@ impl Card {
             pill(mem, rect(4, 4, 24, 24), 0xffffff);
             label(mem, rect(4, 4, 24, 24), "×", 0x333333);
         }
-        if let Some((p, t)) = self.hold {
+        if let Some((p, t)) = self.hold.filter(|_| w >= 20 && h >= 20) {
             let duration = t.elapsed().as_secs_f32() / 0.5;
             let pen = CreatePen(PS_SOLID, 3, 0xff7a00);
             let previous = SelectObject(mem, pen);
@@ -462,11 +494,13 @@ impl Card {
             fill(mem, rect(0, h - 34, w, 34), 0xffeded);
             label(mem, rect(0, h - 34, w, 34), "LocalSend →", 0x993322);
         }
-        BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        GdiFlush();
+        let pixels = std::slice::from_raw_parts(bits, (w * h) as usize);
+        let ok = compositor::present(self.h, pixels, w, h, &self.motion, self.opacity);
+        debug_assert!(ok);
         SelectObject(mem, old);
         DeleteObject(bmp);
         DeleteDC(mem);
-        ReleaseDC(self.h, dc);
     }
     fn save(&mut self, dest: &Path) -> std::io::Result<()> {
         if self.saved && self.path.is_file() {
@@ -509,14 +543,55 @@ fn millis() -> u128 {
         .unwrap_or_default()
         .as_millis()
 }
+fn pictures() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    unsafe {
+        let mut path = null_mut();
+        if SHGetKnownFolderPath(&FOLDERID_Pictures, 0, null_mut(), &mut path) == 0 {
+            let mut len = 0;
+            while *path.add(len) != 0 {
+                len += 1
+            }
+            let p = std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len));
+            windows_sys::Win32::System::Com::CoTaskMemFree(path.cast());
+            return PathBuf::from(p);
+        }
+    }
+    PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join("Pictures")
+}
+fn open_folder(dir: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    fs::create_dir_all(dir)?;
+    let path: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .map(|u| if u == 47 { 92 } else { u })
+        .chain([0])
+        .collect();
+    let res = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("open"),
+            path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if res as usize <= 32 {
+        return Err(std::io::Error::other(format!(
+            "Windows Shell 错误 {}",
+            res as usize
+        )));
+    }
+    Ok(())
+}
 fn folder(root: &Path) -> PathBuf {
     fs::read_to_string(root.join("folder.txt"))
         .ok()
         .map(|s| PathBuf::from(s.trim().trim_start_matches('\u{feff}')))
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join("Pictures/BetterShot")
-        })
+        .unwrap_or_else(|| pictures().join("BetterShot"))
 }
 unsafe fn recycle(path: &Path) -> windows::core::Result<()> {
     use windows::Win32::{System::Com::*, UI::Shell::*};
@@ -658,7 +733,7 @@ impl App {
             );
         } else {
             c.alpha = 255;
-            SetLayeredWindowAttributes(c.h, 0, 255, LWA_ALPHA);
+            c.opacity = 255;
         }
         self.offset = 0;
         self.page = 0;
@@ -696,15 +771,21 @@ impl App {
                 Some((self.transit_target(), if self.hidden { v } else { 1. - v }))
             }
         });
-        let wobble = self.wobble(self.g.hover);
+
         let mut n = 0;
         let (mut col, mut used, mut widest) = (0, 0, 0);
         let now = Instant::now();
         let mut done = vec![];
         let mut top: HWND = null_mut();
+        let stack_hover = if self.cards.iter().any(|c| c.h == self.g.hover && !c.pin) {
+            self.g.hover
+        } else {
+            null_mut()
+        };
         for (i, c) in self.cards.iter_mut().enumerate() {
             let mut bounds: RECT = zeroed();
             GetWindowRect(c.h, &mut bounds);
+            InflateRect(&mut bounds, -PAD, -PAD);
             let scale = GetDpiForWindow(c.h).max(96) as f32 / 96.;
             let j = if !self.expanded && !c.pin {
                 (n + count - self.page % count) % count
@@ -847,9 +928,17 @@ impl App {
                     alpha = (alpha as f32 * (1. - u)) as u8;
                 }
             }
-            let angle = if c.h == self.g.hover { wobble } else { 0. };
-            if angle != c.angle {
-                c.angle = angle;
+            let hover = (c.h == self.g.hover
+                || compact && self.g.hover == stack_hover && !stack_hover.is_null())
+                && !self.g.moving
+                && c.hold.is_none()
+                && !c.zoom
+                && !c.pin
+                && c.closing.is_none()
+                && c.arrival.is_none();
+            let redraw = c.motion.advance(hover, now) || c.opacity != alpha;
+            c.opacity = alpha;
+            if redraw {
                 InvalidateRect(c.h, std::ptr::null(), 0);
             }
             if self.g.full
@@ -872,22 +961,16 @@ impl App {
                 if !c.pin && j == 0 && IsWindowVisible(c.h) == 0 {
                     top = c.h;
                 }
-                SetLayeredWindowAttributes(c.h, 0, alpha, LWA_ALPHA);
                 SetWindowPos(
                     c.h,
                     HWND_TOPMOST,
-                    x,
-                    y,
-                    w,
-                    h,
+                    x - PAD,
+                    y - PAD,
+                    w.max(1) + 2 * PAD,
+                    h.max(1) + 2 * PAD,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
                 );
                 if bounds.right - bounds.left != w || bounds.bottom - bounds.top != h {
-                    let round = CreateRoundRectRgn(0, 0, w + 1, h + 1, 18, 18);
-                    if SetWindowRgn(c.h, round, 1) == 0 {
-                        DeleteObject(round);
-                    }
-
                     c.paint(if j == 0 && !self.expanded { count } else { 0 }, self.page);
                 }
             }
@@ -1075,6 +1158,21 @@ unsafe fn run() {
         app.batch(None, false);
         app.refresh();
     }
+    // Reattach only explicitly requested BetterShot cache entries during an upgrade.
+    if !test {
+        for arg in std::env::args().skip(1) {
+            if let Some(id) = arg.strip_prefix("--resume=") {
+                if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && id.len() <= 20 {
+                    let path = app.root.join(format!("BetterShot-{id}.png"));
+                    if !app.cards.iter().any(|c| c.path == path) {
+                        if let Some(f) = Frame::load_cache(&path) {
+                            app.cards.insert(0, Card::new(f, path, app.anchor));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let keyfile = app.root.join("hotkey");
     let mut key = fs::read(&keyfile)
         .ok()
@@ -1252,6 +1350,7 @@ unsafe fn run() {
                         (2, "更改截图快捷键"),
                         (3, "选择保存文件夹…"),
                         (4, "打开保存文件夹"),
+                        (25, "打开待保存截图目录"),
                         (5, &option(app.g.opts, COPY, "自动拷贝")),
                         (16, &option(app.g.opts, HOVER, "悬停展开")),
                         (17, &option(app.g.opts, CTRL, "双击 Ctrl 截图")),
@@ -1288,7 +1387,7 @@ unsafe fn run() {
                     app.g.moving = false;
                     SetCapture(h);
                     let mut local = p;
-                    ScreenToClient(h, &mut local);
+                    c.local(&mut local);
                     let started = Instant::now();
                     c.hold = Some((local, started));
                     down = Some((h, p, started));
@@ -1395,11 +1494,12 @@ unsafe fn run() {
                             c.zoom = false
                         } else if !moved && t.elapsed().as_millis() < 300 {
                             let mut pt = p;
-                            ScreenToClient(h, &mut pt);
+                            c.local(&mut pt);
                             if c.share {
                                 action = 20;
                                 c.share = false;
-                            } else if !stacked && pt.x < 28 && pt.y < 28 {
+                            } else if !stacked && (0..28).contains(&pt.x) && (0..28).contains(&pt.y)
+                            {
                                 action = 11
                             } else if stacked {
                                 action = 7
@@ -1436,7 +1536,8 @@ unsafe fn run() {
                         } else {
                             c.alpha.saturating_sub(16).max(48)
                         };
-                        SetLayeredWindowAttributes(h, 0, c.alpha, LWA_ALPHA);
+                        c.opacity = c.alpha;
+                        InvalidateRect(h, std::ptr::null(), 0);
                     } else if stacked && down.is_none() {
                         app.flip(up);
                     } else if app.expanded && !c.pin {
@@ -1492,14 +1593,20 @@ unsafe fn run() {
                     .is_ok()
                     {
                         app.dest = path
+                    } else {
+                        warn("保存目录设置失败，原路径未更改")
                     }
                 }
             }
             4 => {
-                let _ = fs::create_dir_all(&app.dest);
-                let _ = std::process::Command::new("explorer.exe")
-                    .arg(&app.dest)
-                    .spawn();
+                if let Err(e) = open_folder(&app.dest) {
+                    warn(&format!("无法打开保存目录 {}\n{e}", app.dest.display()));
+                }
+            }
+            25 => {
+                if let Err(e) = open_folder(&app.root) {
+                    warn(&e.to_string());
+                }
             }
             5 | 16..=19 => {
                 let bit = match action {
@@ -1657,6 +1764,10 @@ unsafe fn smoke(a: &mut App) {
     assert_eq!(a.cards.len(), 2);
     assert!(a.cards[0].surface.is_some());
     assert!(data_object(&a.cards[0].path).is_ok());
+    assert_eq!(
+        Frame::load_cache(&a.cards[0].path).unwrap().data,
+        a.cards[0].f.data
+    );
     assert!(IsWindowVisible(a.cards[0].h) != 0);
     assert_eq!(fg, GetForegroundWindow());
     a.expanded = true;
@@ -1687,7 +1798,7 @@ unsafe fn smoke(a: &mut App) {
     let mut lower: RECT = zeroed();
     GetWindowRect(newest, &mut lower);
     GetWindowRect(a.cards[1].h, &mut upper);
-    assert!(upper.bottom <= lower.top || upper.right <= lower.left);
+    assert!(upper.bottom <= lower.top + 2 * PAD || upper.right <= lower.left + 2 * PAD);
     a.expanded = false;
     for _ in 0..32 {
         a.tick();
@@ -1695,8 +1806,14 @@ unsafe fn smoke(a: &mut App) {
     GetWindowRect(newest, &mut lower);
     GetWindowRect(a.cards[1].h, &mut upper);
     let dpi = GetDpiForWindow(newest).max(96) as f32 / 96.;
-    assert_eq!(lower.right - lower.left, (86. * dpi).round() as i32);
-    assert_eq!(lower.bottom - lower.top, (66. * dpi).round() as i32);
+    assert_eq!(
+        lower.right - lower.left - 2 * PAD,
+        (86. * dpi).round() as i32
+    );
+    assert_eq!(
+        lower.bottom - lower.top - 2 * PAD,
+        (66. * dpi).round() as i32
+    );
     assert_eq!(lower.left - upper.left, (5. * dpi).round() as i32);
     a.flip(false);
     for _ in 0..30 {
