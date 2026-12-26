@@ -314,6 +314,8 @@ struct Card {
     zoom: bool,
     share: bool,
     angle: f32,
+    compact: bool,
+    shift: (i32, i32),
     surface: Option<compositor::Surface>,
 }
 impl Card {
@@ -338,6 +340,8 @@ impl Card {
             zoom: false,
             share: false,
             angle: 0.,
+            compact: false,
+            shift: (0, 0),
             surface: None,
         }
     }
@@ -368,12 +372,15 @@ impl Card {
             self.surface = None;
             self.f.draw(mem, dst);
         }
-        if badge > 1 {
-            pill(mem, rect(w - 36, 4, 32, 24), 0xed762d);
-            label(mem, rect(w - 36, 4, 32, 24), &badge.to_string(), 0xffffff);
+        if self.compact && badge > 0 {
+            let d = (22 * GetDpiForWindow(self.h).max(96) / 96) as i32;
+            let b = rect(w - d - 1, 1, d, d);
+            pill(mem, b, 0xff7a00);
+            label(mem, b, &badge.to_string(), 0xffffff);
+        } else if !self.compact && WindowFromPoint(cursor()) == self.h {
+            pill(mem, rect(4, 4, 24, 24), 0xffffff);
+            label(mem, rect(4, 4, 24, 24), "×", 0x333333);
         }
-        pill(mem, rect(4, 4, 24, 24), 0xffffff);
-        label(mem, rect(4, 4, 24, 24), "×", 0x333333);
         if self.share {
             fill(mem, rect(0, h - 34, w, 34), 0xffeded);
             label(mem, rect(0, h - 34, w, 34), "LocalSend →", 0x993322);
@@ -527,6 +534,7 @@ impl App {
         });
         let wobble = self.wobble(self.g.hover);
         let mut n = 0;
+        let (mut col, mut used, mut widest) = (0, 0, 0);
         let now = Instant::now();
         let mut done = vec![];
         let mut top: HWND = null_mut();
@@ -534,19 +542,14 @@ impl App {
             let mut bounds: RECT = zeroed();
             GetWindowRect(c.h, &mut bounds);
             let scale = GetDpiForWindow(c.h).max(96) as f32 / 96.;
-            let slot = (148. * scale) as i32;
-            let cap = ((r.bottom - r.top - 24) / slot).max(1) as usize;
             let j = n;
             if !c.pin {
                 n += 1;
             }
-            let visible = c.pin
-                || if self.expanded {
-                    j >= self.offset && j < self.offset + cap
-                } else {
-                    j < 3
-                };
-            let mut k = (204. * scale / c.f.w as f32).min(128. * scale / c.f.h as f32);
+            let compact = !self.expanded && !c.pin;
+            c.compact = compact;
+            let mut visible = c.pin || if compact { j < 3 } else { j >= self.offset };
+            let mut k = (220. * scale / c.f.w.max(c.f.h) as f32).min(1.);
             if c.zoom {
                 k = ((r.right - r.left) as f32 * 0.65 / c.f.w as f32)
                     .min((r.bottom - r.top) as f32 * 0.7 / c.f.h as f32);
@@ -555,25 +558,35 @@ impl App {
             let mut h = (c.f.h as f32 * k) as i32 + 8;
             w = w.max(64);
             h = h.max(40);
-            let dx = if self.expanded {
-                0
-            } else {
-                j.min(2) as i32 * 7
-            };
-            let dy = if self.expanded {
-                j.saturating_sub(self.offset) as i32 * slot
-            } else {
-                dx
-            };
+            let margin = (18. * scale).round() as i32;
+            let gap = (10. * scale).round() as i32;
+            let (mut dx, mut dy) = (0, 0);
+            if compact {
+                w = (86. * scale).round() as i32;
+                h = (66. * scale).round() as i32;
+                dx = (5. * scale * j.min(2) as f32).round() as i32;
+                dy = dx;
+            } else if visible && !c.pin && !c.zoom {
+                if used > 0 && used + h > r.bottom - r.top - 2 * margin {
+                    col += widest + gap;
+                    used = 0;
+                    widest = 0;
+                }
+                dx = col;
+                dy = used;
+                used += h + gap;
+                widest = widest.max(w);
+                visible = col + w <= r.right - r.left - 2 * margin;
+            }
             let mut x = if self.corner & 1 == 0 {
-                r.right - 18 - w - dx
+                r.right - margin - w - dx
             } else {
-                r.left + 18 + dx
+                r.left + margin + dx
             };
             let mut y = if self.corner & 2 == 0 {
-                r.bottom - 18 - h - dy
+                r.bottom - margin - h - dy
             } else {
-                r.top + 18 + dy
+                r.top + margin + dy
             };
             if c.zoom {
                 x = (r.left + r.right - w) / 2;
@@ -582,6 +595,21 @@ impl App {
             if c.pin {
                 x = c.x as _;
                 y = c.y as _;
+            }
+            // Interpolate frame size along with position when folding or opening.
+            if c.closing.is_none()
+                && transit.is_none()
+                && IsWindowVisible(c.h) != 0
+                && !c.zoom
+                && !c.pin
+                && c.shift == (0, 0)
+            {
+                let bw = bounds.right - bounds.left;
+                let bh = bounds.bottom - bounds.top;
+                if bw > 4 && bh > 4 {
+                    w = ease_dimension(bw, w);
+                    h = ease_dimension(bh, h);
+                }
             }
             let mut alpha = c.alpha;
             if let Some((t, _)) = c.closing {
@@ -603,6 +631,8 @@ impl App {
                 x = c.x as _;
                 y = c.y as _;
             }
+            x += c.shift.0;
+            y += c.shift.1;
             if let Some((p, u)) = transit {
                 if !c.pin {
                     x += ((p.x - x) as f32 * u) as i32;
@@ -704,6 +734,33 @@ impl App {
         self.offset = 0;
     }
 }
+fn outward(along: i32, across: i32, ms: u128, scale: f32) -> bool {
+    ms < 350 && along as f32 >= 45. * scale && along as f32 > across.abs() as f32 * 1.3
+}
+fn snap(old: usize, dx: i32, dy: i32, ms: u128, scale: f32, nearest: usize) -> usize {
+    if ms >= 700 || (dx as f32).hypot(dy as f32) < 20. * scale {
+        return nearest;
+    }
+    let limit = dx.abs().max(dy.abs()) as f32 * 0.55;
+    let x = if dx.abs() as f32 >= limit {
+        usize::from(dx < 0)
+    } else {
+        old & 1
+    };
+    let y = if dy.abs() as f32 >= limit {
+        2 * usize::from(dy < 0)
+    } else {
+        old & 2
+    };
+    x | y
+}
+fn ease_dimension(a: i32, b: i32) -> i32 {
+    if (a - b).abs() <= 3 {
+        b
+    } else {
+        approach(a as f32, b as f32).round() as i32
+    }
+}
 fn approach(a: f32, b: f32) -> f32 {
     if (a - b).abs() < 1. {
         b
@@ -757,14 +814,19 @@ unsafe fn run() {
         .first()
         .copied()
         .unwrap_or(0);
+    let corner = fs::read(root.join("corner"))
+        .ok()
+        .and_then(|v| v.first().copied())
+        .unwrap_or_default() as usize
+        & 3;
     let mut app = App {
         owner,
         dest: folder(&root),
         root,
         cards: vec![],
         closed: vec![],
-        expanded: false,
-        corner: 0,
+        expanded: true,
+        corner,
         anchor: cursor(),
         hidden: false,
         g: Gestures::new(opts),
@@ -809,6 +871,8 @@ unsafe fn run() {
     let mut m: MSG = zeroed();
     let mut down: Option<(HWND, POINT, Instant)> = None;
     let mut click: Option<Instant> = None;
+    let mut flick = false;
+    let mut moved = false;
     let mut last: Option<(Instant, Vec<u8>)> = None;
     while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
         let h = m.hwnd;
@@ -827,22 +891,40 @@ unsafe fn run() {
             {
                 last = None;
             }
+            if app.cards.is_empty() {
+                click = None;
+            }
             if app.cards.is_empty() && app.g.opts & CTRL == 0 {
                 continue;
             }
-            if click.is_some_and(|t| t.elapsed().as_millis() >= GetDoubleClickTime() as u128) {
+            if let Some((target, _, _)) = down {
+                if GetCapture() != target || GetAsyncKeyState(VK_ESCAPE as _) < 0 {
+                    if GetCapture() == target {
+                        ReleaseCapture();
+                    }
+                    down = None;
+                    flick = false;
+                    moved = false;
+                    app.g.moving = false;
+                    for card in &mut app.cards {
+                        card.shift = (0, 0);
+                        card.zoom = false;
+                    }
+                }
+            }
+            if click.is_some_and(|t| t.elapsed().as_millis() >= 240) {
                 click = None;
                 app.g.auto = false;
                 app.expanded = !app.expanded;
                 app.offset = 0;
                 app.refresh();
             }
-            if app.gestures(down.is_some()) {
+            if app.gestures(down.is_some() || click.is_some()) {
                 app.capture();
             }
             app.tick();
             if let Some((h, _, t)) = down {
-                if !app.g.moving && t.elapsed().as_millis() > 550 {
+                if !moved && app.expanded && t.elapsed().as_millis() >= 500 {
                     if let Some(c) = app.cards.iter_mut().find(|c| c.h == h) {
                         c.zoom = true;
                     }
@@ -909,7 +991,7 @@ unsafe fn run() {
                 );
             }
         } else if let Some(i) = idx {
-            let multiple = app.cards.iter().filter(|c| !c.pin).count() > 1;
+            let stacked = !app.expanded && !app.cards[i].pin;
             let c = &mut app.cards[i];
             if c.closing.is_some() {
                 continue;
@@ -921,66 +1003,105 @@ unsafe fn run() {
                     action = 21;
                 }
                 WM_LBUTTONDOWN => {
+                    click = None;
+                    moved = false;
+                    flick = false;
+                    app.g.moving = false;
                     SetCapture(h);
                     down = Some((h, p, Instant::now()));
                 }
                 WM_MOUSEMOVE => {
                     if let Some((target, a, t)) = down {
-                        if target == h && ((a.x - p.x).abs() > 9 || (a.y - p.y).abs() > 9) {
-                            if !app.expanded
-                                && multiple
-                                && !((app.corner & 1 == 0 && p.x > a.x + 16)
-                                    || (app.corner & 1 != 0 && p.x < a.x - 16))
-                                && !c.pin
-                                && (app.g.moving || t.elapsed().as_millis() < 420)
-                                && (p.x - a.x).abs().max((p.y - a.y).abs()) > 16
-                            {
-                                app.g.moving = true;
-                                let r = area(p);
-                                app.anchor = p;
-                                app.corner = usize::from(p.x < (r.left + r.right) / 2)
-                                    + 2 * usize::from(p.y < (r.top + r.bottom) / 2);
-                            } else if c.pin {
-                                c.x += (p.x - a.x) as f32;
-                                c.y += (p.y - a.y) as f32;
-                                down = Some((h, p, t));
-                                app.g.moving = true;
-                            } else if (app.corner & 1 == 0 && p.x - a.x > 24)
-                                || (app.corner & 1 != 0 && a.x - p.x > 24)
-                            {
-                                ReleaseCapture();
-                                down = None;
-                                action = 11;
-                            } else if (p.x - a.x).abs() > 30 || (p.y - a.y).abs() > 30 {
-                                ReleaseCapture();
-                                down = None;
-                                c.zoom = false;
-                                if drag(h, &app.cards[i].path).is_err() {
-                                    warn("无法开始文件拖放");
+                        if target != h {
+                            continue;
+                        }
+                        let (dx, dy) = (p.x - a.x, p.y - a.y);
+                        let scale = GetDpiForWindow(h).max(96) as f32 / 96.;
+                        if !moved && dx.abs().max(dy.abs()) < (4. * scale) as i32 {
+                            continue;
+                        }
+                        moved = true;
+                        let elapsed = t.elapsed().as_millis();
+                        let along = if app.corner & 1 == 0 { dx } else { -dx };
+                        if c.pin {
+                            c.x += dx as f32;
+                            c.y += dy as f32;
+                            down = Some((h, p, t));
+                        } else if stacked && (app.g.moving || elapsed < 500) {
+                            app.g.moving = true;
+                            for card in &mut app.cards {
+                                if !card.pin {
+                                    card.shift = (dx, dy);
                                 }
+                            }
+                        } else if !stacked && (flick || outward(along, dy, elapsed, scale)) {
+                            flick = true;
+                            c.shift = (
+                                if app.corner & 1 == 0 {
+                                    dx.max(0)
+                                } else {
+                                    dx.min(0)
+                                },
+                                0,
+                            );
+                        } else if stacked || elapsed >= 220 || along as f32 <= dy.abs() as f32 * 1.3
+                        {
+                            ReleaseCapture();
+                            down = None;
+                            c.zoom = false;
+                            if drag(h, &c.path).is_err() {
+                                warn("无法开始文件拖放");
                             }
                         }
                     }
                 }
                 WM_LBUTTONUP => {
                     ReleaseCapture();
-                    if let Some((_, _, t)) = down.take() {
-                        if c.share {
-                            action = 20;
-                            c.share = false;
-                        } else if app.g.moving {
+                    if let Some((_, a, t)) = down.take() {
+                        let scale = GetDpiForWindow(h).max(96) as f32 / 96.;
+                        let (dx, dy) = (p.x - a.x, p.y - a.y);
+                        if app.g.moving {
                             app.g.moving = false;
+                            let r = area(p);
+                            app.corner = snap(
+                                app.corner,
+                                dx,
+                                dy,
+                                t.elapsed().as_millis(),
+                                scale,
+                                usize::from(p.x < (r.left + r.right) / 2)
+                                    + 2 * usize::from(p.y < (r.top + r.bottom) / 2),
+                            );
+                            app.anchor = p;
+                            let _ = fs::write(app.root.join("corner"), [app.corner as u8]);
+                            for card in &mut app.cards {
+                                if !card.pin {
+                                    card.x += card.shift.0 as f32;
+                                    card.y += card.shift.1 as f32;
+                                    card.shift = (0, 0);
+                                }
+                            }
+                        } else if flick {
+                            flick = false;
+                            c.x += c.shift.0 as f32;
+                            c.shift = (0, 0);
+                            if (if app.corner & 1 == 0 { dx } else { -dx }) as f32 >= 45. * scale {
+                                action = 11
+                            }
                         } else if c.zoom {
-                            c.zoom = false;
-                        } else if t.elapsed().as_millis() < 550 {
+                            c.zoom = false
+                        } else if !moved && t.elapsed().as_millis() < 300 {
                             let mut pt = p;
                             ScreenToClient(h, &mut pt);
-                            if pt.x < 28 && pt.y < 28 {
+                            if c.share {
+                                action = 20;
+                                c.share = false;
+                            } else if !stacked && pt.x < 28 && pt.y < 28 {
                                 action = 11
-                            } else {
-                                if multiple && !c.pin {
-                                    click = Some(Instant::now());
-                                }
+                            } else if stacked {
+                                action = 7
+                            } else if !c.pin {
+                                click = Some(Instant::now());
                             }
                         }
                     }
@@ -1017,7 +1138,13 @@ unsafe fn run() {
                         app.offset = if up {
                             app.offset.saturating_sub(1)
                         } else {
-                            (app.offset + 1).min(app.cards.len() - 1)
+                            (app.offset + 1).min(
+                                app.cards
+                                    .iter()
+                                    .filter(|c| !c.pin)
+                                    .count()
+                                    .saturating_sub(1),
+                            )
                         };
                     }
                 }
@@ -1172,6 +1299,8 @@ unsafe fn run() {
             14 => {
                 let c = &mut app.cards[idx.unwrap()];
                 c.pin = !c.pin;
+                app.offset = 0;
+                app.refresh();
             }
             _ => {}
         }
@@ -1201,7 +1330,9 @@ unsafe fn smoke(a: &mut App) {
     editor::check();
     a.dest = a.root.join("saved");
     let fg = GetForegroundWindow();
-    a.add(sample(), cursor());
+    let mut portrait = sample();
+    std::mem::swap(&mut portrait.w, &mut portrait.h);
+    a.add(portrait, cursor());
     std::thread::sleep(std::time::Duration::from_millis(10));
     a.add(sample(), cursor());
     a.tick();
@@ -1216,6 +1347,25 @@ unsafe fn smoke(a: &mut App) {
     }
     assert_ne!(a.cards[0].y, a.cards[1].y);
     let newest = a.cards[0].h;
+    let mut upper: RECT = zeroed();
+    let mut lower: RECT = zeroed();
+    GetWindowRect(newest, &mut lower);
+    GetWindowRect(a.cards[1].h, &mut upper);
+    assert!(upper.bottom <= lower.top || upper.right <= lower.left);
+    a.expanded = false;
+    for _ in 0..32 {
+        a.tick();
+    }
+    GetWindowRect(newest, &mut lower);
+    GetWindowRect(a.cards[1].h, &mut upper);
+    let dpi = GetDpiForWindow(newest).max(96) as f32 / 96.;
+    assert_eq!(lower.right - lower.left, (86. * dpi).round() as i32);
+    assert_eq!(lower.bottom - lower.top, (66. * dpi).round() as i32);
+    assert_eq!(lower.left - upper.left, (5. * dpi).round() as i32);
+    a.expanded = true;
+    for _ in 0..32 {
+        a.tick();
+    }
     a.batch(None, false);
     for _ in 0..35 {
         a.tick();
@@ -1260,6 +1410,17 @@ unsafe fn smoke(a: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directions() {
+        assert!(!outward(24, 0, 55, 1.));
+        assert!(!outward(50, 45, 80, 1.));
+        assert!(!outward(50, 0, 400, 1.));
+        assert!(outward(46, 3, 80, 1.));
+        assert!(!outward(50, 0, 50, 1.5));
+        assert_eq!(snap(0, -55, 2, 150, 1., 0), 1);
+        assert_eq!(snap(1, 0, -90, 140, 1., 1), 3);
+        assert_eq!(snap(1, 80, 0, 800, 1., 1), 1);
+    }
     #[test]
     fn sources() {
         assert!(!snipper("paint.exe"));
