@@ -1,0 +1,953 @@
+#![windows_subsystem = "windows"]
+use std::{
+    fs,
+    mem::{size_of, zeroed},
+    path::{Path, PathBuf},
+    ptr::null_mut,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::{DataExchange::*, LibraryLoader::*, Memory::*, Ole::*, Threading::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+};
+mod frame;
+use frame::*;
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+unsafe fn cursor() -> POINT {
+    let mut p = zeroed();
+    GetCursorPos(&mut p);
+    p
+}
+unsafe fn area(p: POINT) -> RECT {
+    let mut m: MONITORINFO = zeroed();
+    m.cbSize = size_of::<MONITORINFO>() as _;
+    GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut m);
+    m.rcWork
+}
+unsafe fn warn(s: &str) {
+    MessageBoxW(
+        null_mut(),
+        wide(s).as_ptr(),
+        w!("BetterShot"),
+        MB_ICONWARNING | MB_TOPMOST,
+    );
+}
+const TRAY: u32 = WM_APP + 1;
+const PAINT: u32 = WM_APP + 2;
+unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
+    match m {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as _,
+        WM_PAINT => {
+            ValidateRect(h, std::ptr::null());
+            PostMessageW(h, PAINT, 0, 0);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_CLIPBOARDUPDATE | TRAY | WM_CLOSE => {
+            PostMessageW(h, m + 100, a, b);
+            0
+        }
+        _ => DefWindowProcW(h, m, a, b),
+    }
+}
+unsafe fn window(extra: u32) -> HWND {
+    CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | extra,
+        w!("BetterShot.Native"),
+        w!("BetterShot"),
+        WS_POPUP,
+        0,
+        0,
+        1,
+        1,
+        null_mut(),
+        null_mut(),
+        GetModuleHandleW(std::ptr::null()),
+        null_mut(),
+    )
+}
+unsafe fn menu(owner: HWND, items: &[(usize, &str)]) -> i32 {
+    let menu = CreatePopupMenu();
+    for &(id, s) in items {
+        AppendMenuW(
+            menu,
+            if id == 0 { MF_SEPARATOR } else { MF_STRING },
+            id,
+            wide(s).as_ptr(),
+        );
+    }
+    let p = cursor();
+    SetForegroundWindow(owner);
+    let id = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        p.x,
+        p.y,
+        0,
+        owner,
+        std::ptr::null(),
+    );
+    DestroyMenu(menu);
+    PostMessageW(owner, WM_NULL, 0, 0);
+    id
+}
+unsafe fn fill(dc: HDC, r: RECT, c: u32) {
+    let brush = CreateSolidBrush(c);
+    FillRect(dc, &r, brush);
+    DeleteObject(brush);
+}
+unsafe fn label(dc: HDC, r: RECT, s: &str, c: u32) {
+    SetBkMode(dc, TRANSPARENT as _);
+    SetTextColor(dc, c);
+    DrawTextW(
+        dc,
+        wide(s).as_ptr(),
+        -1,
+        &mut { r },
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+}
+unsafe fn select(test: bool) -> Option<(Frame, POINT)> {
+    let desk = rect(
+        GetSystemMetrics(SM_XVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN),
+        GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        GetSystemMetrics(SM_CYVIRTUALSCREEN),
+    );
+    let f = Frame::grab(null_mut(), desk)?;
+    let h = window(0);
+    if h.is_null() {
+        return None;
+    }
+    let mut dim = f.clone();
+    for x in &mut dim.data {
+        *x = (*x as u16 * 6 / 10) as u8;
+    }
+    SetWindowPos(
+        h,
+        HWND_TOPMOST,
+        desk.left,
+        desk.top,
+        f.w,
+        f.h,
+        SWP_SHOWWINDOW,
+    );
+    SetForegroundWindow(h);
+    SetFocus(h);
+    let mut start: Option<POINT> = None;
+    let mut m: MSG = zeroed();
+    SetTimer(h, 90, 30, None);
+    if test {
+        PostMessageW(h, WM_LBUTTONDOWN, 1, 10 | (10 << 16));
+        PostMessageW(h, WM_MOUSEMOVE, 1, 110 | (70 << 16));
+        PostMessageW(h, WM_LBUTTONUP, 0, 110 | (70 << 16));
+    }
+    let result = loop {
+        if GetMessageW(&mut m, h, 0, 0) <= 0
+            || m.message == WM_RBUTTONDOWN
+            || m.message == WM_CLOSE + 100
+            || GetAsyncKeyState(VK_ESCAPE as _) < 0
+            || m.message == WM_KEYDOWN && m.wParam == 27
+        {
+            break None;
+        }
+        let p = POINT {
+            x: (m.lParam as i16 as i32).clamp(0, f.w),
+            y: ((m.lParam >> 16) as i16 as i32).clamp(0, f.h),
+        };
+        if m.message == WM_LBUTTONDOWN {
+            SetCapture(h);
+            start = Some(p)
+        }
+        let a = start.unwrap_or(p);
+        let r = rect(
+            a.x.min(p.x),
+            a.y.min(p.y),
+            (a.x - p.x).abs(),
+            (a.y - p.y).abs(),
+        );
+        if m.message == WM_LBUTTONUP && r.right - r.left > 1 && r.bottom - r.top > 1 {
+            break Some((f.crop(r), cursor()));
+        }
+        if m.message == WM_LBUTTONUP {
+            start = None;
+            ReleaseCapture();
+        }
+        if matches!(m.message, PAINT | WM_MOUSEMOVE | WM_LBUTTONDOWN) {
+            SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
+            let dc = GetDC(h);
+            let mem = CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc, f.w, f.h);
+            let old = SelectObject(mem, bmp);
+            dim.draw(mem, rect(0, 0, f.w, f.h));
+            if start.is_some() {
+                IntersectClipRect(mem, r.left, r.top, r.right, r.bottom);
+                f.draw(mem, rect(0, 0, f.w, f.h));
+                SelectClipRgn(mem, null_mut());
+                FrameRect(mem, &r, GetSysColorBrush(COLOR_HIGHLIGHT));
+                label(
+                    mem,
+                    rect(p.x - 80, p.y - 36, 160, 30),
+                    &format!("{} × {}", r.right - r.left, r.bottom - r.top),
+                    0xffffff,
+                );
+            } else {
+                label(
+                    mem,
+                    rect(p.x - 135, p.y + 20, 270, 32),
+                    "拖动框选 · Esc 取消",
+                    0xffffff,
+                );
+            }
+            BitBlt(dc, 0, 0, f.w, f.h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            ReleaseDC(h, dc);
+        } else {
+            DispatchMessageW(&m);
+        }
+    };
+    ReleaseCapture();
+    DestroyWindow(h);
+    result
+}
+struct Card {
+    h: HWND,
+    f: Frame,
+    path: PathBuf,
+    saved: bool,
+    x: f32,
+    y: f32,
+    closing: Option<(Instant, bool)>,
+    alpha: u8,
+    pin: bool,
+    zoom: bool,
+}
+impl Card {
+    unsafe fn new(f: Frame, path: PathBuf, p: POINT) -> Self {
+        let h = window(WS_EX_NOACTIVATE | WS_EX_LAYERED);
+        DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE as _,
+            (&2u32 as *const u32).cast(),
+            4,
+        );
+        Self {
+            h,
+            f,
+            path,
+            saved: false,
+            x: p.x as _,
+            y: p.y as _,
+            closing: None,
+            alpha: 255,
+            pin: false,
+            zoom: false,
+        }
+    }
+    unsafe fn paint(&self, badge: usize) {
+        let mut r = zeroed();
+        GetClientRect(self.h, &mut r);
+        let (w, h) = (r.right, r.bottom);
+        if w < 8 || h < 8 {
+            return;
+        }
+        let dc = GetDC(self.h);
+        let mem = CreateCompatibleDC(dc);
+        let bmp = CreateCompatibleBitmap(dc, w, h);
+        let old = SelectObject(mem, bmp);
+        fill(mem, r, 0xfdfdfd);
+        let k = ((w - 6) as f32 / self.f.w as f32).min((h - 6) as f32 / self.f.h as f32);
+        let a = (self.f.w as f32 * k) as i32;
+        let b = (self.f.h as f32 * k) as i32;
+        self.f.draw(mem, rect((w - a) / 2, (h - b) / 2, a, b));
+        if badge > 1 {
+            fill(mem, rect(w - 36, 4, 32, 24), 0xed762d);
+            label(mem, rect(w - 36, 4, 32, 24), &badge.to_string(), 0xffffff);
+        }
+        fill(mem, rect(4, 4, 24, 24), 0xffffff);
+        label(mem, rect(4, 4, 24, 24), "×", 0x333333);
+        BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        ReleaseDC(self.h, dc);
+    }
+    fn save(&mut self, dest: &Path) -> std::io::Result<()> {
+        if self.saved {
+            return Ok(());
+        }
+        fs::create_dir_all(dest)?;
+        let path = dest.join(self.path.file_name().unwrap());
+        let mut out = fs::File::create_new(&path)?;
+        if let Err(e) =
+            std::io::copy(&mut fs::File::open(&self.path)?, &mut out).and_then(|_| out.sync_all())
+        {
+            drop(out);
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+        let _ = fs::remove_file(&self.path);
+        self.path = path;
+        self.saved = true;
+        Ok(())
+    }
+    unsafe fn close(&mut self, dest: &Path, delete: bool) {
+        if self.closing.is_some() {
+            return;
+        }
+        if delete {
+            if recycle(&self.path).is_err() {
+                warn("无法移到回收站");
+                return;
+            }
+        } else if let Err(e) = self.save(dest) {
+            warn(&format!("保存失败，已保留卡片。{e}"));
+            return;
+        }
+        self.closing = Some((Instant::now(), delete));
+    }
+}
+fn millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+fn folder(root: &Path) -> PathBuf {
+    fs::read_to_string(root.join("folder.txt"))
+        .ok()
+        .map(|s| PathBuf::from(s.trim().trim_start_matches('\u{feff}')))
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join("Pictures/BetterShot")
+        })
+}
+unsafe fn recycle(path: &Path) -> windows::core::Result<()> {
+    use windows::Win32::{System::Com::*, UI::Shell::*};
+    let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+    let item: IShellItem =
+        SHCreateItemFromParsingName(&windows::core::HSTRING::from(path.as_os_str()), None)?;
+    op.SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION)?;
+    op.DeleteItem(&item, None)?;
+    op.PerformOperations()?;
+    if op.GetAnyOperationsAborted()?.as_bool() || path.exists() {
+        return Err(windows::core::Error::empty());
+    }
+    Ok(())
+}
+unsafe fn pick() -> Option<PathBuf> {
+    use windows::Win32::{System::Com::*, UI::Shell::*};
+    let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+    d.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+    d.Show(None).ok()?;
+    let s = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let p = s.to_string().ok();
+    CoTaskMemFree(Some(s.0.cast()));
+    p.map(PathBuf::from)
+}
+struct App {
+    owner: HWND,
+    root: PathBuf,
+    dest: PathBuf,
+    cards: Vec<Card>,
+    closed: Vec<Card>,
+    expanded: bool,
+    corner: usize,
+    anchor: POINT,
+    hidden: bool,
+    copy: bool,
+    offset: usize,
+}
+impl App {
+    unsafe fn add(&mut self, f: Frame, p: POINT) {
+        let path = self.root.join(format!("BetterShot-{}.png", millis()));
+        if let Err(e) = f.save(&path) {
+            warn(&e.to_string());
+            return;
+        }
+        if self.copy {
+            f.copy(self.owner)
+        }
+        self.anchor = p;
+        self.hidden = false;
+        self.offset = 0;
+        self.cards.insert(0, Card::new(f, path, p));
+        self.refresh();
+    }
+    unsafe fn refresh(&self) {
+        for c in &self.cards {
+            InvalidateRect(c.h, std::ptr::null(), 0);
+        }
+    }
+    unsafe fn restore(&mut self) {
+        self.hidden = false;
+        for mut c in self.closed.drain(..) {
+            c.zoom = false;
+            self.cards.insert(0, c);
+        }
+        self.refresh();
+    }
+    unsafe fn capture(&mut self) {
+        for c in &self.cards {
+            ShowWindow(c.h, SW_HIDE);
+        }
+        DwmFlush();
+        if let Some((f, p)) = select(false) {
+            self.add(f, p)
+        }
+    }
+    unsafe fn tick(&mut self) {
+        let r = area(self.anchor);
+        let count = self.cards.iter().filter(|c| !c.pin).count();
+        let mut n = 0;
+        let mut done = vec![];
+        for (i, c) in self.cards.iter_mut().enumerate() {
+            let mut bounds: RECT = zeroed();
+            GetWindowRect(c.h, &mut bounds);
+            let scale = GetDpiForWindow(c.h).max(96) as f32 / 96.;
+            let slot = (148. * scale) as i32;
+            let cap = ((r.bottom - r.top - 24) / slot).max(1) as usize;
+            let j = n;
+            if !c.pin {
+                n += 1;
+            }
+            let visible = c.pin
+                || if self.expanded {
+                    j >= self.offset && j < self.offset + cap
+                } else {
+                    j < 3
+                };
+            let mut k = (204. * scale / c.f.w as f32).min(128. * scale / c.f.h as f32);
+            if c.zoom {
+                k = ((r.right - r.left) as f32 * 0.65 / c.f.w as f32)
+                    .min((r.bottom - r.top) as f32 * 0.7 / c.f.h as f32);
+            }
+            let mut w = (c.f.w as f32 * k) as i32 + 8;
+            let mut h = (c.f.h as f32 * k) as i32 + 8;
+            w = w.max(64);
+            h = h.max(40);
+            let dx = if self.expanded {
+                0
+            } else {
+                j.min(2) as i32 * 7
+            };
+            let dy = if self.expanded {
+                j.saturating_sub(self.offset) as i32 * slot
+            } else {
+                dx
+            };
+            let mut x = if self.corner & 1 == 0 {
+                r.right - 18 - w - dx
+            } else {
+                r.left + 18 + dx
+            };
+            let mut y = if self.corner & 2 == 0 {
+                r.bottom - 18 - h - dy
+            } else {
+                r.top + 18 + dy
+            };
+            if c.zoom {
+                x = (r.left + r.right - w) / 2;
+                y = (r.top + r.bottom - h) / 2;
+            }
+            if c.pin {
+                x = c.x as _;
+                y = c.y as _;
+            }
+            let mut alpha = c.alpha;
+            if let Some((t, _)) = c.closing {
+                let u = t.elapsed().as_secs_f32() / 0.45;
+                if u >= 1. {
+                    done.push(i);
+                    continue;
+                }
+                let s = 1. - 0.96 * u * u;
+                let (a, b) = ((w as f32 * s) as i32, (h as f32 * s) as i32);
+                x = c.x as i32 + (w - a) / 2;
+                y = c.y as i32 + (h - b) / 2;
+                w = a;
+                h = b;
+                alpha = (alpha as f32 * ((1. - u) / 0.38).min(1.)) as _;
+            } else {
+                c.x = approach(c.x, x as f32);
+                c.y = approach(c.y, y as f32);
+                x = c.x as _;
+                y = c.y as _;
+            }
+            if self.hidden || !visible {
+                if IsWindowVisible(c.h) != 0 {
+                    ShowWindow(c.h, SW_HIDE);
+                }
+                continue;
+            }
+            if bounds.left != x
+                || bounds.top != y
+                || bounds.right - x != w
+                || bounds.bottom - y != h
+                || IsWindowVisible(c.h) == 0
+                || c.closing.is_some()
+            {
+                SetLayeredWindowAttributes(c.h, 0, alpha, LWA_ALPHA);
+                SetWindowPos(
+                    c.h,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
+                );
+                if IsWindowVisible(c.h) != 0 && bounds.right - bounds.left != w {
+                    c.paint(if j == 0 && !self.expanded { count } else { 0 });
+                }
+            }
+        }
+        for i in done.into_iter().rev() {
+            let mut c = self.cards.remove(i);
+            ShowWindow(c.h, SW_HIDE);
+            if c.closing.take().unwrap().1 {
+                DestroyWindow(c.h);
+            } else {
+                self.closed.push(c)
+            }
+            self.refresh();
+        }
+    }
+    unsafe fn batch(&mut self, idx: Option<usize>, delete: bool) {
+        if self.cards.iter().any(|c| c.closing.is_some()) {
+            return;
+        }
+        if !delete {
+            for c in self.closed.drain(..) {
+                DestroyWindow(c.h);
+            }
+        }
+        for (i, c) in self.cards.iter_mut().enumerate() {
+            if idx.is_none_or(|j| j == i) {
+                c.close(&self.dest, delete)
+            }
+        }
+        self.offset = 0;
+    }
+}
+fn approach(a: f32, b: f32) -> f32 {
+    if (a - b).abs() < 1. {
+        b
+    } else {
+        a + (b - a) * 0.28
+    }
+}
+unsafe fn hot(h: HWND, key: u8) -> bool {
+    RegisterHotKey(h, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, key as _) != 0
+}
+fn main() {
+    unsafe { run() }
+}
+unsafe fn run() {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    OleInitialize(null_mut());
+    let test = std::env::args().any(|x| x == "--self-test");
+    let root = if test {
+        std::env::temp_dir().join(format!("BetterShot-test-{}", millis()))
+    } else {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("BetterShot")
+    };
+    if fs::create_dir_all(&root).is_err() {
+        warn("无法创建 BetterShot 缓存");
+        return;
+    }
+    if !test {
+        let mutex = CreateMutexW(std::ptr::null(), 0, w!("Local\\BetterShot.Instance"));
+        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+    }
+    let mut wc: WNDCLASSW = zeroed();
+    wc.hInstance = GetModuleHandleW(std::ptr::null());
+    wc.lpszClassName = w!("BetterShot.Native");
+    wc.lpfnWndProc = Some(proc);
+    wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
+    wc.style = CS_DBLCLKS;
+    RegisterClassW(&wc);
+    let owner = window(0);
+    assert!(!owner.is_null());
+    let mut app = App {
+        owner,
+        dest: folder(&root),
+        root,
+        cards: vec![],
+        closed: vec![],
+        expanded: false,
+        corner: 0,
+        anchor: cursor(),
+        hidden: false,
+        copy: false,
+        offset: 0,
+    };
+
+    let mut tray: NOTIFYICONDATAW = zeroed();
+    tray.cbSize = size_of::<NOTIFYICONDATAW>() as _;
+    tray.hWnd = owner;
+    tray.uID = 1;
+    tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    tray.uCallbackMessage = TRAY;
+    tray.hIcon = LoadIconW(wc.hInstance, 1 as _);
+    tray.szTip[..11].copy_from_slice(&wide("BetterShot"));
+    if Shell_NotifyIconW(NIM_ADD, &tray) == 0 {
+        assert!(!test);
+        warn("托盘初始化失败");
+        return;
+    }
+    if test {
+        assert!(!tray.hIcon.is_null());
+        assert!(hot(owner, b'Q'));
+        UnregisterHotKey(owner, 1);
+        assert_ne!(AddClipboardFormatListener(owner), 0);
+        RemoveClipboardFormatListener(owner);
+        smoke(&mut app);
+        assert_ne!(Shell_NotifyIconW(NIM_DELETE, &tray), 0);
+        return;
+    }
+    let keyfile = app.root.join("hotkey");
+    let mut key = fs::read(&keyfile)
+        .ok()
+        .and_then(|v| v.first().copied())
+        .filter(u8::is_ascii_uppercase)
+        .unwrap_or(b'S');
+    if !hot(owner, key) {
+        warn("快捷键冲突，请在托盘左键菜单更换。")
+    }
+    AddClipboardFormatListener(owner);
+    let mut seq = GetClipboardSequenceNumber();
+    SetTimer(owner, 1, 16, None);
+    let mut m: MSG = zeroed();
+    let mut down: Option<(HWND, POINT, Instant)> = None;
+    let mut last: Option<(Instant, Vec<u8>)> = None;
+    while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+        let h = m.hwnd;
+        let msg = m.message;
+        let p = cursor();
+        let idx = app.cards.iter().position(|c| c.h == h);
+        let mut action = 0;
+        if msg == WM_TIMER {
+            app.tick();
+            if let Some((h, _, t)) = down {
+                if t.elapsed().as_millis() > 550 {
+                    if let Some(c) = app.cards.iter_mut().find(|c| c.h == h) {
+                        c.zoom = true;
+                    }
+                }
+            }
+            continue;
+        }
+        if msg == PAINT {
+            if let Some(i) = idx {
+                app.cards[i].paint(if i == 0 && !app.expanded {
+                    app.cards.len()
+                } else {
+                    0
+                });
+            }
+            continue;
+        }
+        if msg == WM_CLIPBOARDUPDATE + 100 {
+            let next = GetClipboardSequenceNumber();
+            if seq != next {
+                seq = next;
+                if let Some(f) = clipboard() {
+                    if last
+                        .as_ref()
+                        .is_none_or(|(t, d)| t.elapsed().as_secs() > 2 || d != &f.data)
+                    {
+                        last = Some((Instant::now(), f.data.clone()));
+                        app.add(f, p);
+                    }
+                }
+            }
+            continue;
+        }
+        if msg == WM_HOTKEY {
+            action = 1
+        } else if msg == TRAY + 100 {
+            if m.lParam as u32 == WM_RBUTTONUP {
+                action = 1
+            }
+            if m.lParam as u32 == WM_LBUTTONUP {
+                let s = format!("选区截图    Ctrl + Shift + {}", key as char);
+                action = menu(
+                    owner,
+                    &[
+                        (1, &s),
+                        (2, "更改截图快捷键"),
+                        (3, "选择保存文件夹…"),
+                        (4, "打开保存文件夹"),
+                        (
+                            5,
+                            if app.copy {
+                                "✓ 自动拷贝"
+                            } else {
+                                "自动拷贝"
+                            },
+                        ),
+                        (0, ""),
+                        (6, "显示 / 隐藏截图"),
+                        (7, "展开 / 堆叠"),
+                        (8, "关闭全部并保存"),
+                        (9, "恢复上次关闭"),
+                        (0, ""),
+                        (10, "退出并保存"),
+                    ],
+                );
+            }
+        } else if let Some(i) = idx {
+            let c = &mut app.cards[i];
+            match msg {
+                WM_LBUTTONDOWN => {
+                    SetCapture(h);
+                    down = Some((h, p, Instant::now()));
+                }
+                WM_MOUSEMOVE => {
+                    if let Some((target, a, t)) = down {
+                        if target == h && ((a.x - p.x).abs() > 9 || (a.y - p.y).abs() > 9) {
+                            if c.pin {
+                                c.x += (p.x - a.x) as f32;
+                                c.y += (p.y - a.y) as f32;
+                                down = Some((h, p, t));
+                            } else if (app.corner & 1 == 0 && p.x - a.x > 24)
+                                || (app.corner & 1 != 0 && a.x - p.x > 24)
+                            {
+                                ReleaseCapture();
+                                down = None;
+                                action = 11;
+                            } else if (p.x - a.x).abs() > 30 || (p.y - a.y).abs() > 30 {
+                                ReleaseCapture();
+                                down = None;
+                                c.zoom = false;
+                                if !app.expanded
+                                    && app.cards.len() > 1
+                                    && t.elapsed().as_millis() < 420
+                                {
+                                    let r = area(p);
+                                    app.anchor = p;
+                                    app.corner = usize::from(p.x < (r.left + r.right) / 2)
+                                        + 2 * usize::from(p.y < (r.top + r.bottom) / 2);
+                                } else if drag(h, &app.cards[i].path).is_err() {
+                                    warn("无法开始文件拖放");
+                                }
+                            }
+                        }
+                    }
+                }
+                WM_LBUTTONUP => {
+                    ReleaseCapture();
+                    if let Some((_, _, t)) = down.take() {
+                        if c.zoom {
+                            c.zoom = false;
+                        } else if t.elapsed().as_millis() < 550 {
+                            let mut pt = p;
+                            ScreenToClient(h, &mut pt);
+                            if pt.x < 28 && pt.y < 28 {
+                                action = 11
+                            } else {
+                                action = 7
+                            }
+                        }
+                    }
+                }
+                WM_RBUTTONUP => {
+                    action = menu(
+                        owner,
+                        &[
+                            (12, "复制图片"),
+                            (13, "预览 / 返回"),
+                            (14, "钉图 / 取消钉图"),
+                            (0, ""),
+                            (11, "关闭并保存"),
+                            (15, "移到回收站"),
+                            (8, "关闭全部并保存"),
+                            (9, "恢复上次关闭"),
+                        ],
+                    )
+                }
+                WM_MOUSEWHEEL => {
+                    let up = (m.wParam >> 16) as i16 > 0;
+                    if GetAsyncKeyState(VK_CONTROL as _) < 0 {
+                        c.alpha = if up {
+                            c.alpha.saturating_add(16)
+                        } else {
+                            c.alpha.saturating_sub(16).max(48)
+                        };
+                        SetLayeredWindowAttributes(h, 0, c.alpha, LWA_ALPHA);
+                    } else if app.expanded {
+                        app.offset = if up {
+                            app.offset.saturating_sub(1)
+                        } else {
+                            (app.offset + 1).min(app.cards.len() - 1)
+                        };
+                    }
+                }
+                _ => {
+                    DispatchMessageW(&m);
+                }
+            }
+        } else {
+            DispatchMessageW(&m);
+        }
+        match action {
+            1 => app.capture(),
+            2 => {
+                let k = menu(
+                    owner,
+                    &[
+                        (83, "Ctrl + Shift + S"),
+                        (65, "Ctrl + Shift + A"),
+                        (81, "Ctrl + Shift + Q"),
+                        (88, "Ctrl + Shift + X"),
+                    ],
+                ) as u8;
+                if k != 0 {
+                    UnregisterHotKey(owner, 1);
+                    if hot(owner, k) {
+                        key = k;
+                        let _ = fs::write(&keyfile, [key]);
+                    } else {
+                        hot(owner, key);
+                        warn("快捷键已被占用");
+                    }
+                }
+            }
+            3 => {
+                if let Some(path) = pick() {
+                    if fs::write(
+                        app.root.join("folder.txt"),
+                        path.to_string_lossy().as_bytes(),
+                    )
+                    .is_ok()
+                    {
+                        app.dest = path
+                    }
+                }
+            }
+            4 => {
+                let _ = fs::create_dir_all(&app.dest);
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(&app.dest)
+                    .spawn();
+            }
+            5 => app.copy = !app.copy,
+            6 => app.hidden = !app.hidden,
+            7 => {
+                app.expanded = !app.expanded;
+                app.offset = 0;
+                app.refresh();
+            }
+            8 => app.batch(None, false),
+            9 => app.restore(),
+            10 => {
+                if app
+                    .cards
+                    .iter_mut()
+                    .all(|c| c.closing.is_some() || c.save(&app.dest).is_ok())
+                {
+                    break;
+                } else {
+                    warn("保存失败，暂不退出");
+                }
+            }
+            11 | 15 => app.batch(idx, action == 15),
+            12 => app.cards[idx.unwrap()].f.copy(owner),
+            13 => {
+                let c = &mut app.cards[idx.unwrap()];
+                c.zoom = !c.zoom;
+            }
+            14 => {
+                let c = &mut app.cards[idx.unwrap()];
+                c.pin = !c.pin;
+            }
+            _ => {}
+        }
+    }
+    Shell_NotifyIconW(NIM_DELETE, &tray);
+    UnregisterHotKey(owner, 1);
+    RemoveClipboardFormatListener(owner);
+    OleUninitialize();
+}
+fn sample() -> Frame {
+    Frame {
+        w: 320,
+        h: 180,
+        data: [80, 165, 240, 255].repeat(320 * 180),
+    }
+}
+unsafe fn smoke(a: &mut App) {
+    let (crop, _) = select(true).unwrap();
+    assert_eq!((crop.w, crop.h), (100, 60));
+    drop(crop);
+    a.dest = a.root.join("saved");
+    let fg = GetForegroundWindow();
+    a.add(sample(), cursor());
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    a.add(sample(), cursor());
+    a.tick();
+    assert_eq!(a.cards.len(), 2);
+    assert!(IsWindowVisible(a.cards[0].h) != 0);
+    assert_eq!(fg, GetForegroundWindow());
+    a.expanded = true;
+    for _ in 0..32 {
+        a.tick();
+    }
+    assert_ne!(a.cards[0].y, a.cards[1].y);
+    a.batch(None, false);
+    for _ in 0..35 {
+        a.tick();
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    assert_eq!(a.closed.len(), 2);
+    assert_eq!(fs::read_dir(&a.dest).unwrap().count(), 2);
+    for c in &a.closed {
+        assert!(c.path.is_file());
+    }
+    a.restore();
+    a.tick();
+    assert_eq!(a.cards.len(), 2);
+    assert_ne!(IsWindowVisible(a.cards[0].h), 0);
+    let mut collision = Card::new(sample(), a.root.join("duplicate.png"), cursor());
+    fs::write(&collision.path, b"new").unwrap();
+    fs::write(a.dest.join("duplicate.png"), b"existing").unwrap();
+    assert!(collision.save(&a.dest).is_err());
+    assert_eq!(fs::read(a.dest.join("duplicate.png")).unwrap(), b"existing");
+    fs::remove_dir_all(&a.root).unwrap();
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sources() {
+        assert!(!snipper("paint.exe"));
+        assert!(!snipper("fakeSnippingTool.exe"));
+        assert!(snipper("C:\\Apps\\SnippingTool.exe"));
+    }
+    #[test]
+    fn pixels() {
+        let f = sample().crop(rect(3, 6, 9, 8));
+        assert_eq!(f.data.len(), 288);
+        assert_eq!(f.w, 9);
+    }
+}
