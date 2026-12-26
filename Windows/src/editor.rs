@@ -1,6 +1,12 @@
 use super::*;
 #[derive(Clone)]
-pub enum Layer {
+pub struct Layer {
+    shape: Shape,
+    color: u32,
+    width: i32,
+}
+#[derive(Clone)]
+enum Shape {
     Oval(RECT),
     Mask(RECT),
     Line(POINT, POINT, bool),
@@ -9,7 +15,7 @@ pub enum Layer {
     Text(i32, i32, String),
     Box(RECT),
 }
-impl Layer {
+impl Shape {
     fn bounds(&self) -> RECT {
         match self {
             Self::Text(x, y, t) => rect(*x, *y, (t.chars().count().max(1) * 32) as i32, 38),
@@ -86,7 +92,7 @@ fn mosaic(f: &mut Frame, r: RECT) {
 unsafe fn render(base: &Frame, layers: &[Layer]) -> Frame {
     let mut f = base.clone();
     for l in layers {
-        if let Layer::Block(r) = l {
+        if let Shape::Block(r) = &l.shape {
             mosaic(&mut f, *r)
         }
     }
@@ -117,24 +123,24 @@ unsafe fn render(base: &Frame, layers: &[Layer]) -> Frame {
     );
     let prev = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as _);
-    SetTextColor(dc, 0x3030ed);
-    let brush = CreateSolidBrush(0x3030ed);
-    let pen = CreatePen(PS_SOLID, 4, 0x3030ed);
-    let prev_pen = SelectObject(dc, pen);
     let prev_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
     for l in layers {
-        match l {
-            Layer::Text(x, y, t) => {
+        SetTextColor(dc, l.color);
+        let brush = CreateSolidBrush(l.color);
+        let pen = CreatePen(PS_SOLID, l.width, l.color);
+        let prev_pen = SelectObject(dc, pen);
+        match &l.shape {
+            Shape::Text(x, y, t) => {
                 let s = wide(t);
                 TextOutW(dc, *x, *y, s.as_ptr(), s.len() as i32 - 1);
             }
-            Layer::Oval(r) => {
+            Shape::Oval(r) => {
                 Ellipse(dc, r.left, r.top, r.right, r.bottom);
             }
-            Layer::Pen(v) => {
+            Shape::Pen(v) => {
                 Polyline(dc, v.as_ptr(), v.len() as i32);
             }
-            Layer::Line(a, b, arrow) => {
+            Shape::Line(a, b, arrow) => {
                 MoveToEx(dc, a.x, a.y, null_mut());
                 LineTo(dc, b.x, b.y);
                 if *arrow {
@@ -149,25 +155,25 @@ unsafe fn render(base: &Frame, layers: &[Layer]) -> Frame {
                     }
                 }
             }
-            Layer::Mask(r) => fill(dc, *r, 0x151515),
-            Layer::Box(r) => {
+            Shape::Mask(r) => fill(dc, *r, 0x151515),
+            Shape::Box(r) => {
                 let mut b = *r;
-                for _ in 0..4 {
+                for _ in 0..l.width {
                     FrameRect(dc, &b, brush);
                     InflateRect(&mut b, -1, -1);
                 }
             }
             _ => {}
         }
+        SelectObject(dc, prev_pen);
+        DeleteObject(pen);
+        DeleteObject(brush);
     }
-    SelectObject(dc, prev_pen);
     SelectObject(dc, prev_brush);
-    DeleteObject(pen);
     GdiFlush();
     std::ptr::copy_nonoverlapping(ptr.cast(), f.data.as_mut_ptr(), f.data.len());
     SelectObject(dc, prev);
     DeleteObject(font);
-    DeleteObject(brush);
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
@@ -189,13 +195,13 @@ unsafe fn read_edit(edit: HWND, layers: &mut [Layer], active: &mut Option<usize>
     if let Some(i) = active.take() {
         let mut buf = vec![0; GetWindowTextLengthW(edit) as usize + 1];
         let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
-        if let Layer::Text(_, _, s) = &mut layers[i] {
+        if let Shape::Text(_, _, s) = &mut layers[i].shape {
             *s = String::from_utf16_lossy(&buf[..n as usize])
         }
         ShowWindow(edit, SW_HIDE);
     }
 }
-const TOOLS: [(usize, &str); 13] = [
+const TOOLS: [(usize, &str); 15] = [
     (0, "矩形"),
     (7, "椭圆"),
     (8, "直线"),
@@ -206,6 +212,8 @@ const TOOLS: [(usize, &str); 13] = [
     (11, "遮盖"),
     (3, "移动"),
     (12, "橡皮"),
+    (13, "颜色"),
+    (14, "粗细"),
     (4, "撤销"),
     (6, "取消"),
     (5, "完成"),
@@ -234,11 +242,11 @@ pub unsafe fn open(
     let w = if other.is_some() {
         maxw
     } else {
-        (base.w + px(32)).max(px(754)).min(maxw)
+        (base.w + px(32)).max(px(840)).min(maxw)
     };
-    let cols = if w < px(650) { 7 } else { 13 };
+    let cols = if w < px(750) { 8 } else { 15 };
     let row = px(46);
-    let bar = if cols == 7 { 2 * row } else { row };
+    let bar = if cols == 8 { 2 * row } else { row };
     let slot = (w - px(16)) / cols;
     let button = |i: i32| {
         rect(
@@ -299,9 +307,12 @@ pub unsafe fn open(
         GetModuleHandleW(std::ptr::null()),
         null_mut(),
     );
+    SendMessageW(edit, WM_SETFONT, ui as usize, 1);
     let mut layers = initial.to_vec();
     let mut history = vec![];
     let mut mode = 0;
+    let mut width = 4;
+    let mut color = 0x3030ed;
     let mut active = None;
     let mut start: Option<(POINT, Option<Layer>)> = None;
     let mut m: MSG = zeroed();
@@ -329,7 +340,7 @@ pub unsafe fn open(
             0,
             (((viewport.top + 70) << 16) | (viewport.left + 100)) as isize,
         );
-        let b = button(12);
+        let b = button(14);
         PostMessageW(
             win,
             WM_LBUTTONDOWN,
@@ -359,6 +370,17 @@ pub unsafe fn open(
             } else {
                 for (i, &(tool, caption)) in TOOLS.iter().enumerate() {
                     let r = button(i as i32);
+                    if tool == 13 || tool == 14 {
+                        let cx = (r.left + r.right) / 2;
+                        let cy = (r.top + r.bottom) / 2;
+                        let radius = if tool == 13 { px(9) } else { px(width + 1) };
+                        pill(
+                            back,
+                            rect(cx - radius, cy - radius, 2 * radius, 2 * radius),
+                            if tool == 13 { color } else { 0x383330 },
+                        );
+                        continue;
+                    }
                     let active = mode == tool;
                     if active || tool == 5 {
                         pill(back, r, if active { 0xff7a00 } else { 0xe66b09 });
@@ -436,6 +458,33 @@ pub unsafe fn open(
             };
             match button {
                 0..=3 | 7..=12 => mode = button as usize,
+                13 => {
+                    let choice = menu(
+                        win,
+                        &[
+                            (1, "红色"),
+                            (2, "橙色"),
+                            (3, "黄色"),
+                            (4, "绿色"),
+                            (5, "蓝色"),
+                            (6, "紫色"),
+                            (7, "黑色"),
+                            (8, "白色"),
+                        ],
+                    );
+                    if choice > 0 {
+                        color = [
+                            0x3030ed, 0x008aff, 0x00dfff, 0x42b32c, 0xff7500, 0xe34693, 0x151515,
+                            0xffffff,
+                        ][choice as usize - 1];
+                    }
+                }
+                14 => {
+                    let choice = menu(win, &[(2, "细   2 px"), (4, "中   4 px"), (8, "粗   8 px")]);
+                    if choice > 0 {
+                        width = choice;
+                    }
+                }
                 4 => {
                     if let Some(old) = history.pop() {
                         layers = old;
@@ -446,7 +495,12 @@ pub unsafe fn open(
                 5 => break Some((render(base, &layers), layers)),
                 6 => break None,
                 _ if PtInRect(&viewport, pt) != 0 => {
-                    let hit = layers.iter().rposition(|l| PtInRect(&l.bounds(), p) != 0);
+                    let hit = layers
+                        .iter()
+                        .rposition(|l| PtInRect(&l.shape.bounds(), p) != 0);
+                    if (mode == 3 || mode == 12) && hit.is_none() {
+                        continue;
+                    }
                     history.push(layers.clone());
                     if mode == 12 {
                         if let Some(i) = hit {
@@ -454,21 +508,25 @@ pub unsafe fn open(
                         }
                     } else if mode == 2 {
                         let i = hit
-                            .filter(|i| matches!(layers[*i], Layer::Text(..)))
+                            .filter(|i| matches!(layers[*i].shape, Shape::Text(..)))
                             .unwrap_or_else(|| {
-                                layers.push(Layer::Text(p.x, p.y, String::new()));
+                                layers.push(Layer {
+                                    shape: Shape::Text(p.x, p.y, String::new()),
+                                    color,
+                                    width,
+                                });
                                 layers.len() - 1
                             });
-                        if let Layer::Text(_, _, s) = &layers[i] {
+                        if let Shape::Text(_, _, s) = &layers[i].shape {
                             SetWindowTextW(edit, wide(s).as_ptr());
                         }
                         SetWindowPos(
                             edit,
                             HWND_TOP,
-                            pt.x.min(w - 360),
-                            pt.y.min(h - 40),
-                            350,
-                            34,
+                            pt.x.min(w - px(240)),
+                            pt.y.min(h - px(36)),
+                            px(230),
+                            px(32),
                             SWP_SHOWWINDOW,
                         );
                         SetFocus(edit);
@@ -484,13 +542,17 @@ pub unsafe fn open(
                         start = Some((p, None));
                         SetCapture(win);
                         let r = rect(p.x, p.y, 1, 1);
-                        layers.push(match mode {
-                            0 => Layer::Box(r),
-                            7 => Layer::Oval(r),
-                            8 | 9 => Layer::Line(p, p, mode == 9),
-                            10 => Layer::Pen(vec![p]),
-                            11 => Layer::Mask(r),
-                            _ => Layer::Block(r),
+                        layers.push(Layer {
+                            shape: match mode {
+                                0 => Shape::Box(r),
+                                7 => Shape::Oval(r),
+                                8 | 9 => Shape::Line(p, p, mode == 9),
+                                10 => Shape::Pen(vec![p]),
+                                11 => Shape::Mask(r),
+                                _ => Shape::Block(r),
+                            },
+                            color,
+                            width,
                         });
                     }
                 }
@@ -508,13 +570,13 @@ pub unsafe fn open(
             );
             let current = layers.last_mut().unwrap();
             if let Some(mut l) = layer.clone() {
-                l.shift(p.x - a.x, p.y - a.y);
+                l.shape.shift(p.x - a.x, p.y - a.y);
                 *current = l
             } else {
-                match current {
-                    Layer::Box(b) | Layer::Block(b) | Layer::Mask(b) | Layer::Oval(b) => *b = r,
-                    Layer::Line(_, end, _) => *end = p,
-                    Layer::Pen(v) => v.push(p),
+                match &mut current.shape {
+                    Shape::Box(b) | Shape::Block(b) | Shape::Mask(b) | Shape::Oval(b) => *b = r,
+                    Shape::Line(_, end, _) => *end = p,
+                    Shape::Pen(v) => v.push(p),
                     _ => {}
                 }
             }
@@ -579,8 +641,16 @@ pub unsafe fn check() {
     let img = render(
         &f,
         &[
-            Layer::Text(10, 10, "BetterShot".into()),
-            Layer::Box(rect(5, 5, 250, 75)),
+            Layer {
+                shape: Shape::Text(10, 10, "BetterShot".into()),
+                color: 0x3030ed,
+                width: 4,
+            },
+            Layer {
+                shape: Shape::Box(rect(5, 5, 250, 75)),
+                color: 0x3030ed,
+                width: 4,
+            },
         ],
     );
     assert_ne!(img.data, f.data);

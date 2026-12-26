@@ -574,6 +574,7 @@ impl App {
             return;
         }
         self.hidden = false;
+        self.g.manual(false);
         for mut c in self.closed.drain(..) {
             c.zoom = false;
             c.slide = false;
@@ -1065,7 +1066,10 @@ unsafe fn run() {
                 continue;
             }
             if let Some((target, _, _)) = down {
-                if GetCapture() != target || GetAsyncKeyState(VK_ESCAPE as _) < 0 {
+                if GetCapture() != target
+                    || GetAsyncKeyState(VK_ESCAPE as _) < 0
+                    || GetAsyncKeyState(VK_LBUTTON as _) >= 0
+                {
                     if GetCapture() == target {
                         ReleaseCapture();
                     }
@@ -1081,9 +1085,9 @@ unsafe fn run() {
                     }
                 }
             }
-            if click.is_some_and(|t| t.elapsed().as_millis() >= 240) {
+            if click.is_some_and(|t| t.elapsed().as_millis() >= 120) {
                 click = None;
-                app.g.auto = false;
+                app.g.manual(app.expanded);
                 app.expanded = !app.expanded;
                 app.offset = 0;
                 app.refresh();
@@ -1415,6 +1419,9 @@ unsafe fn run() {
                 if bit != START || startup(app.g.opts & START == 0) {
                     app.g.opts ^= bit;
                     let _ = fs::write(&prefs, [app.g.opts]);
+                    if bit == HOVER {
+                        app.g.manual(false);
+                    }
                     if bit == GAME {
                         if app.g.opts & GAME != 0 {
                             UnregisterHotKey(owner, 1);
@@ -1432,7 +1439,7 @@ unsafe fn run() {
                 app.g.transit = Some(Instant::now());
             }
             7 => {
-                app.g.auto = false;
+                app.g.manual(app.expanded);
                 app.expanded = !app.expanded;
                 app.offset = 0;
                 app.refresh();

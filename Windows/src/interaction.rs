@@ -71,6 +71,8 @@ unsafe fn fullscreen() -> bool {
 pub struct Gestures {
     pub opts: u8,
     pub auto: bool,
+    wait_exit: bool,
+    blocked_until: Option<Instant>,
     pub full: bool,
     pub transit: Option<Instant>,
     pub moving: bool,
@@ -82,10 +84,49 @@ pub struct Gestures {
     used: bool,
 }
 impl Gestures {
+    pub fn manual(&mut self, collapsing: bool) {
+        self.auto = false;
+        self.wait_exit = collapsing;
+        self.since = Instant::now();
+        self.blocked_until = Some(self.since + std::time::Duration::from_millis(320));
+    }
+    fn hover_action(
+        &mut self,
+        expanded: bool,
+        inside: bool,
+        pressed: bool,
+        now: Instant,
+    ) -> Option<bool> {
+        if pressed || self.blocked_until.is_some_and(|until| now < until) {
+            self.since = now;
+            return None;
+        }
+        if self.wait_exit {
+            if !inside {
+                self.wait_exit = false;
+            }
+            self.since = now;
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.since).as_millis();
+        if inside && !expanded && elapsed >= 450 {
+            self.auto = true;
+            self.since = now;
+            return Some(true);
+        }
+        if !inside && expanded && self.auto && elapsed >= 1200 {
+            self.manual(true);
+            return Some(false);
+        }
+        None
+    }
+
     pub fn new(opts: u8) -> Self {
         Self {
             opts,
             auto: false,
+            wait_exit: false,
+            blocked_until: None,
             full: false,
             transit: None,
             moving: false,
@@ -131,18 +172,10 @@ impl App {
             }
         }
         g.alt = alt;
-        if !pressed && !self.hidden && g.opts & HOVER != 0 {
-            if !hover.is_null()
-                && !self.expanded
-                && g.since.elapsed().as_millis() >= 450
-                && self.cards.iter().any(|c| c.h == hover && !c.pin)
-            {
-                self.expanded = true;
-                g.auto = true;
-                self.refresh();
-            } else if hover.is_null() && g.auto && g.since.elapsed().as_millis() >= 1200 {
-                self.expanded = false;
-                g.auto = false;
+        if !self.hidden && !g.full && g.opts & (HOVER | GAME) == HOVER {
+            let inside = !hover.is_null() && self.cards.iter().any(|c| c.h == hover && !c.pin);
+            if let Some(show) = g.hover_action(self.expanded, inside, pressed, now) {
+                self.expanded = show;
                 self.offset = 0;
                 self.refresh();
             }
@@ -191,5 +224,29 @@ impl App {
                 y: b.bottom,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    #[test]
+    fn hover_and_latch() {
+        let mut g = Gestures::new(HOVER);
+        let start = g.since;
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(g.hover_action(false, true, false, at(449)), None);
+        assert_eq!(g.hover_action(false, true, false, at(450)), Some(true));
+        g.since = at(500);
+        assert_eq!(g.hover_action(true, false, false, at(1699)), None);
+        assert_eq!(g.hover_action(true, false, false, at(1700)), Some(false));
+        assert_eq!(g.hover_action(false, true, false, at(2700)), None);
+        g.manual(false);
+        assert_eq!(g.hover_action(true, false, false, at(5000)), None);
+        g.manual(true);
+        assert_eq!(g.hover_action(false, true, false, at(6000)), None);
+        assert_eq!(g.hover_action(false, false, false, at(6200)), None);
+        assert_eq!(g.hover_action(false, true, false, at(6700)), Some(true));
     }
 }
