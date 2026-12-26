@@ -126,8 +126,15 @@ impl Frame {
 }
 pub unsafe fn clipboard() -> Option<Frame> {
     let mut pid = 0;
-    GetWindowThreadProcessId(GetClipboardOwner(), &mut pid);
+    let owner = GetClipboardOwner();
+    if owner.is_null() {
+        return None;
+    }
+    GetWindowThreadProcessId(owner, &mut pid);
     let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if proc.is_null() {
+        return None;
+    }
     let mut buf = [0u16; 1024];
     let mut len = 1024;
     let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
@@ -136,6 +143,10 @@ pub unsafe fn clipboard() -> Option<Frame> {
         || !snipper(&String::from_utf16_lossy(&buf[..len as usize]))
         || OpenClipboard(null_mut()) == 0
     {
+        return None;
+    }
+    if GetClipboardOwner() != owner {
+        CloseClipboard();
         return None;
     }
     let b = GetClipboardData(2);
@@ -160,14 +171,17 @@ pub fn snipper(path: &str) -> bool {
         "snippingtool.exe" | "screensketch.exe" | "screenclippinghost.exe"
     )
 }
-pub unsafe fn drag(h: HWND, p: &Path) -> windows::core::Result<()> {
-    use windows::Win32::{
-        System::{Com::IDataObject, Ole::DROPEFFECT_COPY},
-        UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop},
-    };
+pub unsafe fn data_object(
+    p: &Path,
+) -> windows::core::Result<windows::Win32::System::Com::IDataObject> {
+    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
     let item: IShellItem =
         SHCreateItemFromParsingName(&windows::core::HSTRING::from(p.as_os_str()), None)?;
-    let obj: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
+    item.BindToHandler(None, &BHID_DataObject)
+}
+pub unsafe fn drag(h: HWND, p: &Path) -> windows::core::Result<()> {
+    use windows::Win32::{System::Ole::DROPEFFECT_COPY, UI::Shell::SHDoDragDrop};
+    let obj = data_object(p)?;
     SHDoDragDrop(
         windows::Win32::Foundation::HWND(h),
         &obj,

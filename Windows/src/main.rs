@@ -17,6 +17,8 @@ use windows_sys::{
 };
 mod interaction;
 use interaction::*;
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU};
+mod compositor;
 mod editor;
 mod frame;
 use frame::*;
@@ -53,7 +55,64 @@ unsafe fn warn(s: &str) {
 const TRAY: u32 = WM_APP + 1;
 const PAINT: u32 = WM_APP + 2;
 unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
+    static TASKBAR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if m >= 0xc000 && m == *TASKBAR.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated"))) {
+        PostMessageW(h, WM_APP + 3, 0, 0);
+        return 0;
+    }
     match m {
+        WM_MEASUREITEM if a == 0 && b != 0 => {
+            let row = &mut *(b as *mut MEASUREITEMSTRUCT);
+            let dpi = GetDpiForWindow(h).max(96);
+            row.itemWidth = 238 * dpi / 96;
+            row.itemHeight = 31 * dpi / 96;
+            1
+        }
+        WM_DRAWITEM if a == 0 && b != 0 => {
+            let row = &*(b as *const DRAWITEMSTRUCT);
+            if row.CtlType != ODT_MENU || row.itemData == 0 {
+                return 0;
+            }
+            let mut r = row.rcItem;
+            let dc = row.hDC;
+            let selected = row.itemState & ODS_SELECTED != 0;
+            fill(dc, r, 0xffffff);
+            if selected {
+                InflateRect(&mut r, -3, -1);
+                pill(dc, r, 0xfde7d6);
+            }
+            let dpi = GetDpiForWindow(h).max(96) as i32;
+            let font = CreateFontW(
+                -15 * dpi / 96,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                w!("Microsoft YaHei UI"),
+            );
+            let old = SelectObject(dc, font);
+            SetBkMode(dc, TRANSPARENT as _);
+            SetTextColor(dc, if row.itemID == 15 { 0x3535cd } else { 0x32261e });
+            r.left = row.rcItem.left + 15 * dpi / 96;
+            DrawTextW(
+                dc,
+                row.itemData as *const u16,
+                -1,
+                &mut r,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(dc, old);
+            DeleteObject(font);
+            1
+        }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as _,
         WM_PAINT => {
             ValidateRect(h, std::ptr::null());
@@ -86,12 +145,14 @@ unsafe fn window(extra: u32) -> HWND {
 }
 unsafe fn menu(owner: HWND, items: &[(usize, &str)]) -> i32 {
     let menu = CreatePopupMenu();
-    for &(id, s) in items {
+    // Keep the UTF-16 buffers alive until TrackPopupMenu returns.
+    let labels: Vec<_> = items.iter().map(|(_, s)| wide(s)).collect();
+    for (&(id, _), s) in items.iter().zip(&labels) {
         AppendMenuW(
             menu,
-            if id == 0 { MF_SEPARATOR } else { MF_STRING },
+            if id == 0 { MF_SEPARATOR } else { MF_OWNERDRAW },
             id,
-            wide(s).as_ptr(),
+            s.as_ptr(),
         );
     }
     let p = cursor();
@@ -108,6 +169,16 @@ unsafe fn menu(owner: HWND, items: &[(usize, &str)]) -> i32 {
     DestroyMenu(menu);
     PostMessageW(owner, WM_NULL, 0, 0);
     id
+}
+unsafe fn pill(dc: HDC, r: RECT, c: u32) {
+    let b = CreateSolidBrush(c);
+    let prev = SelectObject(dc, b);
+    let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    let d = r.bottom - r.top;
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, d, d);
+    SelectObject(dc, pen);
+    SelectObject(dc, prev);
+    DeleteObject(b);
 }
 unsafe fn fill(dc: HDC, r: RECT, c: u32) {
     let brush = CreateSolidBrush(c);
@@ -242,6 +313,8 @@ struct Card {
     pin: bool,
     zoom: bool,
     share: bool,
+    angle: f32,
+    surface: Option<compositor::Surface>,
 }
 impl Card {
     unsafe fn new(f: Frame, path: PathBuf, p: POINT) -> Self {
@@ -264,9 +337,11 @@ impl Card {
             pin: false,
             zoom: false,
             share: false,
+            angle: 0.,
+            surface: None,
         }
     }
-    unsafe fn paint(&self, badge: usize) {
+    unsafe fn paint(&mut self, badge: usize) {
         let mut r = zeroed();
         GetClientRect(self.h, &mut r);
         let (w, h) = (r.right, r.bottom);
@@ -281,12 +356,23 @@ impl Card {
         let k = ((w - 6) as f32 / self.f.w as f32).min((h - 6) as f32 / self.f.h as f32);
         let a = (self.f.w as f32 * k) as i32;
         let b = (self.f.h as f32 * k) as i32;
-        self.f.draw(mem, rect((w - a) / 2, (h - b) / 2, a, b));
+        let dst = rect((w - a) / 2, (h - b) / 2, a, b);
+        if self.surface.is_none() {
+            self.surface = compositor::Surface::new(&self.f).ok();
+        }
+        if self
+            .surface
+            .as_ref()
+            .is_none_or(|s| s.draw(mem, r, dst, self.angle).is_err())
+        {
+            self.surface = None;
+            self.f.draw(mem, dst);
+        }
         if badge > 1 {
-            fill(mem, rect(w - 36, 4, 32, 24), 0xed762d);
+            pill(mem, rect(w - 36, 4, 32, 24), 0xed762d);
             label(mem, rect(w - 36, 4, 32, 24), &badge.to_string(), 0xffffff);
         }
-        fill(mem, rect(4, 4, 24, 24), 0xffffff);
+        pill(mem, rect(4, 4, 24, 24), 0xffffff);
         label(mem, rect(4, 4, 24, 24), "×", 0x333333);
         if self.share {
             fill(mem, rect(0, h - 34, w, 34), 0xffeded);
@@ -299,19 +385,19 @@ impl Card {
         ReleaseDC(self.h, dc);
     }
     fn save(&mut self, dest: &Path) -> std::io::Result<()> {
-        if self.saved {
+        if self.saved && self.path.is_file() {
             return Ok(());
         }
         fs::create_dir_all(dest)?;
         let path = dest.join(self.path.file_name().unwrap());
+        let mut src = fs::File::open(&self.path)?;
         let mut out = fs::File::create_new(&path)?;
-        if let Err(e) =
-            std::io::copy(&mut fs::File::open(&self.path)?, &mut out).and_then(|_| out.sync_all())
-        {
+        if let Err(e) = std::io::copy(&mut src, &mut out).and_then(|_| out.sync_all()) {
             drop(out);
             let _ = fs::remove_file(path);
             return Err(e);
         }
+        drop(src);
         let _ = fs::remove_file(&self.path);
         self.path = path;
         self.saved = true;
@@ -398,6 +484,7 @@ impl App {
         self.hidden = false;
         self.offset = 0;
         self.cards.insert(0, Card::new(f, path, p));
+        self.g.transit = None;
         self.refresh();
     }
     unsafe fn refresh(&self) {
@@ -406,6 +493,9 @@ impl App {
         }
     }
     unsafe fn restore(&mut self) {
+        if self.cards.iter().any(|c| c.closing.is_some()) {
+            return;
+        }
         self.hidden = false;
         for mut c in self.closed.drain(..) {
             c.zoom = false;
@@ -437,7 +527,9 @@ impl App {
         });
         let wobble = self.wobble(self.g.hover);
         let mut n = 0;
+        let now = Instant::now();
         let mut done = vec![];
+        let mut top: HWND = null_mut();
         for (i, c) in self.cards.iter_mut().enumerate() {
             let mut bounds: RECT = zeroed();
             GetWindowRect(c.h, &mut bounds);
@@ -493,7 +585,7 @@ impl App {
             }
             let mut alpha = c.alpha;
             if let Some((t, _)) = c.closing {
-                let u = t.elapsed().as_secs_f32() / 0.45;
+                let u = now.duration_since(t).as_secs_f32() / 0.45;
                 if u >= 1. {
                     done.push(i);
                     continue;
@@ -519,8 +611,11 @@ impl App {
                     h = (h as f32 * (1. - u)) as i32;
                     alpha = (alpha as f32 * (1. - u)) as u8;
                 }
-            } else if c.h == self.g.hover && !c.pin {
-                x += wobble;
+            }
+            let angle = if c.h == self.g.hover { wobble } else { 0. };
+            if angle != c.angle {
+                c.angle = angle;
+                InvalidateRect(c.h, std::ptr::null(), 0);
             }
             if self.g.full
                 || self.g.opts & GAME != 0
@@ -539,6 +634,9 @@ impl App {
                 || IsWindowVisible(c.h) == 0
                 || c.closing.is_some()
             {
+                if !c.pin && j == 0 && IsWindowVisible(c.h) == 0 {
+                    top = c.h;
+                }
                 SetLayeredWindowAttributes(c.h, 0, alpha, LWA_ALPHA);
                 SetWindowPos(
                     c.h,
@@ -549,10 +647,26 @@ impl App {
                     h,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
                 );
-                if IsWindowVisible(c.h) != 0 && bounds.right - bounds.left != w {
+                if bounds.right - bounds.left != w || bounds.bottom - bounds.top != h {
+                    let round = CreateRoundRectRgn(0, 0, w + 1, h + 1, 18, 18);
+                    if SetWindowRgn(c.h, round, 1) == 0 {
+                        DeleteObject(round);
+                    }
+
                     c.paint(if j == 0 && !self.expanded { count } else { 0 });
                 }
             }
+        }
+        if !top.is_null() {
+            SetWindowPos(
+                top,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
         for i in done.into_iter().rev() {
             let mut c = self.cards.remove(i);
@@ -560,6 +674,7 @@ impl App {
             if c.closing.take().unwrap().1 {
                 DestroyWindow(c.h);
             } else {
+                c.surface = None;
                 self.closed.push(c)
             }
             self.refresh();
@@ -577,6 +692,13 @@ impl App {
         for (i, c) in self.cards.iter_mut().enumerate() {
             if idx.is_none_or(|j| j == i) {
                 c.close(&self.dest, delete)
+            }
+        }
+        // Start after all potentially slow file operations; never split the batch across frames.
+        let start = Instant::now();
+        for c in &mut self.cards {
+            if let Some((time, _)) = &mut c.closing {
+                *time = start;
             }
         }
         self.offset = 0;
@@ -604,7 +726,13 @@ unsafe fn run() {
     } else {
         PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("BetterShot")
     };
-    if fs::create_dir_all(&root).is_err() {
+    if (if test {
+        fs::create_dir(&root)
+    } else {
+        fs::create_dir_all(&root)
+    })
+    .is_err()
+    {
         warn("无法创建 BetterShot 缓存");
         return;
     }
@@ -619,7 +747,7 @@ unsafe fn run() {
     wc.lpszClassName = w!("BetterShot.Native");
     wc.lpfnWndProc = Some(proc);
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-    wc.style = CS_DBLCLKS;
+    wc.style = CS_DBLCLKS | CS_DROPSHADOW;
     RegisterClassW(&wc);
     let owner = window(0);
     assert!(!owner.is_null());
@@ -680,14 +808,35 @@ unsafe fn run() {
     SetTimer(owner, 1, 16, None);
     let mut m: MSG = zeroed();
     let mut down: Option<(HWND, POINT, Instant)> = None;
+    let mut click: Option<Instant> = None;
     let mut last: Option<(Instant, Vec<u8>)> = None;
     while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
         let h = m.hwnd;
         let msg = m.message;
+        if msg == WM_APP + 3 && h == owner {
+            Shell_NotifyIconW(NIM_ADD, &tray);
+            continue;
+        }
         let p = cursor();
         let idx = app.cards.iter().position(|c| c.h == h);
         let mut action = 0;
         if msg == WM_TIMER {
+            if last
+                .as_ref()
+                .is_some_and(|(t, _)| t.elapsed().as_secs() > 2)
+            {
+                last = None;
+            }
+            if app.cards.is_empty() && app.g.opts & CTRL == 0 {
+                continue;
+            }
+            if click.is_some_and(|t| t.elapsed().as_millis() >= GetDoubleClickTime() as u128) {
+                click = None;
+                app.g.auto = false;
+                app.expanded = !app.expanded;
+                app.offset = 0;
+                app.refresh();
+            }
             if app.gestures(down.is_some()) {
                 app.capture();
             }
@@ -703,11 +852,13 @@ unsafe fn run() {
         }
         if msg == PAINT {
             if let Some(i) = idx {
-                app.cards[i].paint(if i == 0 && !app.expanded {
-                    app.cards.len()
-                } else {
-                    0
-                });
+                let badge =
+                    if !app.cards[i].pin && app.cards[..i].iter().all(|c| c.pin) && !app.expanded {
+                        app.cards.iter().filter(|c| !c.pin).count()
+                    } else {
+                        0
+                    };
+                app.cards[i].paint(badge);
             }
             continue;
         }
@@ -758,10 +909,14 @@ unsafe fn run() {
                 );
             }
         } else if let Some(i) = idx {
-            let multiple = app.cards.len() > 1;
+            let multiple = app.cards.iter().filter(|c| !c.pin).count() > 1;
             let c = &mut app.cards[i];
+            if c.closing.is_some() {
+                continue;
+            }
             match msg {
                 WM_LBUTTONDBLCLK => {
+                    click = None;
                     down = None;
                     action = 21;
                 }
@@ -774,6 +929,8 @@ unsafe fn run() {
                         if target == h && ((a.x - p.x).abs() > 9 || (a.y - p.y).abs() > 9) {
                             if !app.expanded
                                 && multiple
+                                && !((app.corner & 1 == 0 && p.x > a.x + 16)
+                                    || (app.corner & 1 != 0 && p.x < a.x - 16))
                                 && !c.pin
                                 && (app.g.moving || t.elapsed().as_millis() < 420)
                                 && (p.x - a.x).abs().max((p.y - a.y).abs()) > 16
@@ -821,7 +978,9 @@ unsafe fn run() {
                             if pt.x < 28 && pt.y < 28 {
                                 action = 11
                             } else {
-                                action = 7
+                                if multiple && !c.pin {
+                                    click = Some(Instant::now());
+                                }
                             }
                         }
                     }
@@ -870,7 +1029,7 @@ unsafe fn run() {
             DispatchMessageW(&m);
         }
         match action {
-            1 => app.capture(),
+            1 if app.g.opts & GAME == 0 => app.capture(),
             2 => {
                 let k = menu(
                     owner,
@@ -883,7 +1042,7 @@ unsafe fn run() {
                 ) as u8;
                 if k != 0 {
                     UnregisterHotKey(owner, 1);
-                    if hot(owner, k) {
+                    if app.g.opts & GAME != 0 || hot(owner, k) {
                         key = k;
                         let _ = fs::write(&keyfile, [key]);
                     } else {
@@ -984,6 +1143,7 @@ unsafe fn run() {
                         }
                         c.saved = false;
                         c.path = path;
+                        c.surface = None;
                         c.f = f;
                         app.refresh();
                     } else {
@@ -1029,6 +1189,12 @@ fn sample() -> Frame {
     }
 }
 unsafe fn smoke(a: &mut App) {
+    unsafe extern "system" fn dismiss(h: HWND, _: u32, id: usize, _: u32) {
+        KillTimer(h, id);
+        EndMenu();
+    }
+    SetTimer(a.owner, 77, 150, Some(dismiss));
+    assert_eq!(menu(a.owner, &[(1, "选区截图"), (0, ""), (2, "退出")]), 0);
     let (crop, _) = select(true).unwrap();
     assert_eq!((crop.w, crop.h), (100, 60));
     drop(crop);
@@ -1040,6 +1206,8 @@ unsafe fn smoke(a: &mut App) {
     a.add(sample(), cursor());
     a.tick();
     assert_eq!(a.cards.len(), 2);
+    assert!(a.cards[0].surface.is_some());
+    assert!(data_object(&a.cards[0].path).is_ok());
     assert!(IsWindowVisible(a.cards[0].h) != 0);
     assert_eq!(fg, GetForegroundWindow());
     a.expanded = true;
@@ -1047,6 +1215,7 @@ unsafe fn smoke(a: &mut App) {
         a.tick();
     }
     assert_ne!(a.cards[0].y, a.cards[1].y);
+    let newest = a.cards[0].h;
     a.batch(None, false);
     for _ in 0..35 {
         a.tick();
@@ -1058,9 +1227,29 @@ unsafe fn smoke(a: &mut App) {
         assert!(c.path.is_file());
     }
     a.restore();
+    assert_eq!(newest, a.cards[0].h);
     a.tick();
     assert_eq!(a.cards.len(), 2);
     assert_ne!(IsWindowVisible(a.cards[0].h), 0);
+    a.hidden = true;
+    a.g.transit = Some(Instant::now());
+    a.tick();
+    a.g.transit = None;
+    a.tick();
+    assert_eq!(IsWindowVisible(newest), 0);
+    a.hidden = false;
+    a.tick();
+    assert_ne!(IsWindowVisible(newest), 0);
+    a.g.opts = GAME;
+    a.tick();
+    assert_eq!(IsWindowVisible(newest), 0);
+    a.g.opts = 0;
+    if std::env::args().any(|s| s == "--test-recycle") {
+        let path = a.root.join("BetterShot-recycle-smoke.png");
+        sample().save(&path).unwrap();
+        recycle(&path).unwrap();
+        assert!(!path.exists());
+    }
     let mut collision = Card::new(sample(), a.root.join("duplicate.png"), cursor());
     fs::write(&collision.path, b"new").unwrap();
     fs::write(a.dest.join("duplicate.png"), b"existing").unwrap();
