@@ -196,7 +196,7 @@ unsafe fn label(dc: HDC, r: RECT, s: &str, c: u32) {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 }
-unsafe fn select(test: bool) -> Option<(Frame, POINT)> {
+unsafe fn select(test: bool) -> Option<(Frame, RECT)> {
     let desk = rect(
         GetSystemMetrics(SM_XVIRTUALSCREEN),
         GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -231,6 +231,17 @@ unsafe fn select(test: bool) -> Option<(Frame, POINT)> {
         PostMessageW(h, WM_MOUSEMOVE, 1, 110 | (70 << 16));
         PostMessageW(h, WM_LBUTTONUP, 0, 110 | (70 << 16));
     }
+    // Cache the dimmed virtual desktop and reuse both DCs throughout selection.
+    let dc = GetDC(h);
+    let mem = CreateCompatibleDC(dc);
+    let bmp = CreateCompatibleBitmap(dc, f.w, f.h);
+    let old = SelectObject(mem, bmp);
+    let bg = CreateCompatibleDC(dc);
+    let dark = CreateCompatibleBitmap(dc, f.w, f.h);
+    let prev = SelectObject(bg, dark);
+    dim.draw(bg, rect(0, 0, f.w, f.h));
+    drop(dim);
+    let origin = cursor();
     let result = loop {
         if GetMessageW(&mut m, h, 0, 0) <= 0
             || m.message == WM_RBUTTONDOWN
@@ -240,9 +251,16 @@ unsafe fn select(test: bool) -> Option<(Frame, POINT)> {
         {
             break None;
         }
-        let p = POINT {
-            x: (m.lParam as i16 as i32).clamp(0, f.w),
-            y: ((m.lParam >> 16) as i16 as i32).clamp(0, f.h),
+        let p = if m.message == PAINT {
+            POINT {
+                x: origin.x - desk.left,
+                y: origin.y - desk.top,
+            }
+        } else {
+            POINT {
+                x: (m.lParam as i16 as i32).clamp(0, f.w),
+                y: ((m.lParam >> 16) as i16 as i32).clamp(0, f.h),
+            }
         };
         if m.message == WM_LBUTTONDOWN {
             SetCapture(h);
@@ -256,7 +274,15 @@ unsafe fn select(test: bool) -> Option<(Frame, POINT)> {
             (a.y - p.y).abs(),
         );
         if m.message == WM_LBUTTONUP && r.right - r.left > 1 && r.bottom - r.top > 1 {
-            break Some((f.crop(r), cursor()));
+            break Some((
+                f.crop(r),
+                rect(
+                    desk.left + r.left,
+                    desk.top + r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                ),
+            ));
         }
         if m.message == WM_LBUTTONUP {
             start = None;
@@ -264,19 +290,38 @@ unsafe fn select(test: bool) -> Option<(Frame, POINT)> {
         }
         if matches!(m.message, PAINT | WM_MOUSEMOVE | WM_LBUTTONDOWN) {
             SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
-            let dc = GetDC(h);
-            let mem = CreateCompatibleDC(dc);
-            let bmp = CreateCompatibleBitmap(dc, f.w, f.h);
-            let old = SelectObject(mem, bmp);
-            dim.draw(mem, rect(0, 0, f.w, f.h));
+            BitBlt(mem, 0, 0, f.w, f.h, bg, 0, 0, SRCCOPY);
             if start.is_some() {
-                IntersectClipRect(mem, r.left, r.top, r.right, r.bottom);
-                f.draw(mem, rect(0, 0, f.w, f.h));
-                SelectClipRgn(mem, null_mut());
+                let rw = r.right - r.left;
+                let rh = r.bottom - r.top;
+                if rw > 0 && rh > 0 {
+                    StretchDIBits(
+                        mem,
+                        r.left,
+                        r.top,
+                        rw,
+                        rh,
+                        r.left,
+                        r.top,
+                        rw,
+                        rh,
+                        f.data.as_ptr().cast(),
+                        &f.info(),
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                }
+                let info = rect(
+                    (p.x - 65).clamp(0, (f.w - 130).max(0)),
+                    if p.y < 40 { p.y + 15 } else { p.y - 36 },
+                    130,
+                    28,
+                );
+                pill(mem, info, 0x392b24);
                 FrameRect(mem, &r, GetSysColorBrush(COLOR_HIGHLIGHT));
                 label(
                     mem,
-                    rect(p.x - 80, p.y - 36, 160, 30),
+                    info,
                     &format!("{} × {}", r.right - r.left, r.bottom - r.top),
                     0xffffff,
                 );
@@ -289,14 +334,17 @@ unsafe fn select(test: bool) -> Option<(Frame, POINT)> {
                 );
             }
             BitBlt(dc, 0, 0, f.w, f.h, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old);
-            DeleteObject(bmp);
-            DeleteDC(mem);
-            ReleaseDC(h, dc);
         } else {
             DispatchMessageW(&m);
         }
     };
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    SelectObject(bg, prev);
+    DeleteObject(dark);
+    DeleteDC(bg);
+    ReleaseDC(h, dc);
     ReleaseCapture();
     DestroyWindow(h);
     result
@@ -304,6 +352,11 @@ unsafe fn select(test: bool) -> Option<(Frame, POINT)> {
 struct Card {
     h: HWND,
     f: Frame,
+    original: Option<Frame>,
+    layers: Vec<editor::Layer>,
+    slide: bool,
+    arrival: Option<(Instant, RECT)>,
+    hold: Option<(POINT, Instant)>,
     path: PathBuf,
     saved: bool,
     x: f32,
@@ -331,6 +384,11 @@ impl Card {
             h,
             f,
             path,
+            original: None,
+            layers: vec![],
+            slide: false,
+            arrival: None,
+            hold: None,
             saved: false,
             x: p.x as _,
             y: p.y as _,
@@ -380,6 +438,17 @@ impl Card {
         } else if !self.compact && WindowFromPoint(cursor()) == self.h {
             pill(mem, rect(4, 4, 24, 24), 0xffffff);
             label(mem, rect(4, 4, 24, 24), "×", 0x333333);
+        }
+        if let Some((p, t)) = self.hold {
+            let duration = t.elapsed().as_secs_f32() / 0.5;
+            let pen = CreatePen(PS_SOLID, 3, 0xff7a00);
+            let previous = SelectObject(mem, pen);
+            let cx = (p.x + 16).clamp(10, (w - 10).max(10));
+            let cy = (p.y + 16).clamp(10, (h - 10).max(10));
+            MoveToEx(mem, cx, cy - 9, null_mut());
+            AngleArc(mem, cx, cy, 9, 90., -360. * duration.min(1.));
+            SelectObject(mem, previous);
+            DeleteObject(pen);
         }
         if self.share {
             fill(mem, rect(0, h - 34, w, 34), 0xffeded);
@@ -488,10 +557,11 @@ impl App {
             f.copy(self.owner)
         }
         self.anchor = p;
-        self.hidden = false;
         self.offset = 0;
         self.cards.insert(0, Card::new(f, path, p));
-        self.g.transit = None;
+        if !self.hidden {
+            self.g.transit = None;
+        }
         self.refresh();
     }
     unsafe fn refresh(&self) {
@@ -506,8 +576,37 @@ impl App {
         self.hidden = false;
         for mut c in self.closed.drain(..) {
             c.zoom = false;
+            c.slide = false;
             self.cards.insert(0, c);
         }
+        self.refresh();
+    }
+    unsafe fn toggle_pin(&mut self, i: usize) {
+        let n = self.cards.iter().filter(|c| c.pin).count();
+        let c = &mut self.cards[i];
+        c.pin = !c.pin;
+        c.zoom = false;
+        c.arrival = None;
+        if c.pin {
+            let r = area(cursor());
+            let (w, h) = pin_size(&c.f, r);
+            let cascade = (n % 5) as i32 * 24;
+            c.x = ((r.left + r.right - w) / 2 + cascade).min(r.right - w) as f32;
+            c.y = ((r.top + r.bottom - h) / 2 + cascade).min(r.bottom - h) as f32;
+            SetWindowPos(
+                c.h,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        } else {
+            c.alpha = 255;
+            SetLayeredWindowAttributes(c.h, 0, 255, LWA_ALPHA);
+        }
+        self.offset = 0;
         self.refresh();
     }
     unsafe fn capture(&mut self) {
@@ -515,8 +614,18 @@ impl App {
             ShowWindow(c.h, SW_HIDE);
         }
         DwmFlush();
-        if let Some((f, p)) = select(false) {
-            self.add(f, p)
+        if let Some((f, r)) = select(false) {
+            let n = self.cards.len();
+            self.add(
+                f,
+                POINT {
+                    x: (r.left + r.right) / 2,
+                    y: (r.top + r.bottom) / 2,
+                },
+            );
+            if self.cards.len() > n && !self.hidden {
+                self.cards[0].arrival = Some((Instant::now(), r));
+            }
         }
     }
     unsafe fn tick(&mut self) {
@@ -593,11 +702,19 @@ impl App {
                 y = (r.top + r.bottom - h) / 2;
             }
             if c.pin {
+                let monitor = area(POINT {
+                    x: c.x as i32,
+                    y: c.y as i32,
+                });
+                if !c.zoom {
+                    (w, h) = pin_size(&c.f, monitor);
+                }
                 x = c.x as _;
                 y = c.y as _;
             }
             // Interpolate frame size along with position when folding or opening.
             if c.closing.is_none()
+                && c.arrival.is_none()
                 && transit.is_none()
                 && IsWindowVisible(c.h) != 0
                 && !c.zoom
@@ -613,18 +730,39 @@ impl App {
             }
             let mut alpha = c.alpha;
             if let Some((t, _)) = c.closing {
-                let u = now.duration_since(t).as_secs_f32() / 0.45;
+                let u = now.duration_since(t).as_secs_f32() / if c.slide { 0.22 } else { 0.45 };
                 if u >= 1. {
                     done.push(i);
                     continue;
                 }
-                let s = 1. - 0.96 * u * u;
-                let (a, b) = ((w as f32 * s) as i32, (h as f32 * s) as i32);
-                x = c.x as i32 + (w - a) / 2;
-                y = c.y as i32 + (h - b) / 2;
-                w = a;
-                h = b;
-                alpha = (alpha as f32 * ((1. - u) / 0.38).min(1.)) as _;
+                if c.slide {
+                    let dir = if self.corner & 1 == 0 { 1. } else { -1. };
+                    x = (c.x + dir * w as f32 * 0.75 * (1. - (1. - u).powi(3))) as i32;
+                    y = c.y as i32;
+                    alpha = (alpha as f32 * (1. - u)) as u8;
+                } else {
+                    let s = 1. - 0.96 * u * u;
+                    let (a, b) = ((w as f32 * s) as i32, (h as f32 * s) as i32);
+                    x = c.x as i32 + (w - a) / 2;
+                    y = c.y as i32 + (h - b) / 2;
+                    w = a;
+                    h = b;
+                    alpha = (alpha as f32 * ((1. - u) / 0.38).min(1.)) as _;
+                }
+            } else if let Some((start, from)) = c.arrival {
+                let u = (now.duration_since(start).as_secs_f32() / 0.30).min(1.);
+                let mix = |src: i32, dst: i32| {
+                    (dst as f32 + (src - dst) as f32 * (1. - u).powi(4)).round() as i32
+                };
+                x = mix(from.left, x);
+                y = mix(from.top, y);
+                w = mix(from.right - from.left, w);
+                h = mix(from.bottom - from.top, h);
+                c.x = x as f32;
+                c.y = y as f32;
+                if u >= 1. {
+                    c.arrival = None;
+                }
             } else {
                 c.x = approach(c.x, x as f32);
                 c.y = approach(c.y, y as f32);
@@ -714,13 +852,15 @@ impl App {
         if self.cards.iter().any(|c| c.closing.is_some()) {
             return;
         }
-        if !delete {
+        if !delete && !self.cards.is_empty() {
             for c in self.closed.drain(..) {
                 DestroyWindow(c.h);
             }
         }
         for (i, c) in self.cards.iter_mut().enumerate() {
             if idx.is_none_or(|j| j == i) {
+                c.arrival = None;
+                c.hold = None;
                 c.close(&self.dest, delete)
             }
         }
@@ -733,6 +873,15 @@ impl App {
         }
         self.offset = 0;
     }
+}
+fn pin_size(f: &Frame, r: RECT) -> (i32, i32) {
+    let k = 1f32
+        .min((r.right - r.left) as f32 * 0.65 / f.w as f32)
+        .min((r.bottom - r.top) as f32 * 0.7 / f.h as f32);
+    (
+        ((f.w as f32 * k).round() as i32 + 8).max(64),
+        ((f.h as f32 * k).round() as i32 + 8).max(40),
+    )
 }
 fn outward(along: i32, across: i32, ms: u128, scale: f32) -> bool {
     ms < 350 && along as f32 >= 45. * scale && along as f32 > across.abs() as f32 * 1.3
@@ -853,8 +1002,9 @@ unsafe fn run() {
         assert_ne!(AddClipboardFormatListener(owner), 0);
         RemoveClipboardFormatListener(owner);
         smoke(&mut app);
-        assert_ne!(Shell_NotifyIconW(NIM_DELETE, &tray), 0);
-        return;
+        // Continue through the production message pump with a real pending WM_PAINT.
+        app.batch(None, false);
+        app.refresh();
     }
     let keyfile = app.root.join("hotkey");
     let mut key = fs::read(&keyfile)
@@ -862,10 +1012,13 @@ unsafe fn run() {
         .and_then(|v| v.first().copied())
         .filter(u8::is_ascii_uppercase)
         .unwrap_or(b'S');
-    if opts & GAME == 0 && !hot(owner, key) {
+    if !test && opts & GAME == 0 && !hot(owner, key) {
         warn("快捷键冲突，请在托盘左键菜单更换。")
     }
-    AddClipboardFormatListener(owner);
+    if !test {
+        AddClipboardFormatListener(owner);
+    }
+    let deadline = Instant::now();
     let mut seq = GetClipboardSequenceNumber();
     SetTimer(owner, 1, 16, None);
     let mut m: MSG = zeroed();
@@ -877,11 +1030,24 @@ unsafe fn run() {
     while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
         let h = m.hwnd;
         let msg = m.message;
+        if test {
+            assert!(deadline.elapsed().as_secs() < 4, "message loop starved");
+            if app.cards.is_empty() {
+                assert_eq!(app.closed.len(), 2);
+                fs::remove_dir_all(&app.root).unwrap();
+                break;
+            }
+        }
         if msg == WM_APP + 3 && h == owner {
             Shell_NotifyIconW(NIM_ADD, &tray);
             continue;
         }
-        let p = cursor();
+        // Read the cursor at message time, not after an expensive redraw or modal loop.
+        let p = if (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg) {
+            m.pt
+        } else {
+            cursor()
+        };
         let idx = app.cards.iter().position(|c| c.h == h);
         let mut action = 0;
         if msg == WM_TIMER {
@@ -893,6 +1059,7 @@ unsafe fn run() {
             }
             if app.cards.is_empty() {
                 click = None;
+                app.g.auto = false;
             }
             if app.cards.is_empty() && app.g.opts & CTRL == 0 {
                 continue;
@@ -908,6 +1075,8 @@ unsafe fn run() {
                     app.g.moving = false;
                     for card in &mut app.cards {
                         card.shift = (0, 0);
+                        card.hold = None;
+                        InvalidateRect(card.h, std::ptr::null(), 0);
                         card.zoom = false;
                     }
                 }
@@ -919,13 +1088,28 @@ unsafe fn run() {
                 app.offset = 0;
                 app.refresh();
             }
-            if app.gestures(down.is_some() || click.is_some()) {
+            if !test && app.gestures(down.is_some() || click.is_some()) {
                 app.capture();
             }
             app.tick();
             if let Some((h, _, t)) = down {
+                if !moved && t.elapsed().as_millis() <= 520 {
+                    InvalidateRect(h, std::ptr::null(), 0);
+                }
+                if !moved && !app.expanded && t.elapsed().as_millis() >= 500 {
+                    if let Some(c) = app.cards.iter_mut().find(|c| c.h == h && !c.pin) {
+                        c.hold = None;
+                        ReleaseCapture();
+                        down = None;
+                        InvalidateRect(h, std::ptr::null(), 0);
+                        if drag(h, &c.path).is_err() {
+                            warn("无法开始文件拖放");
+                        }
+                    }
+                }
                 if !moved && app.expanded && t.elapsed().as_millis() >= 500 {
-                    if let Some(c) = app.cards.iter_mut().find(|c| c.h == h) {
+                    if let Some(c) = app.cards.iter_mut().find(|c| c.h == h && !c.pin) {
+                        c.hold = None;
                         c.zoom = true;
                     }
                 }
@@ -993,7 +1177,9 @@ unsafe fn run() {
         } else if let Some(i) = idx {
             let stacked = !app.expanded && !app.cards[i].pin;
             let c = &mut app.cards[i];
-            if c.closing.is_some() {
+            if c.closing.is_some() || c.arrival.is_some() {
+                // Unvalidated WM_PAINT starves WM_TIMER. Suppress clicks only.
+                DispatchMessageW(&m);
                 continue;
             }
             match msg {
@@ -1008,7 +1194,11 @@ unsafe fn run() {
                     flick = false;
                     app.g.moving = false;
                     SetCapture(h);
-                    down = Some((h, p, Instant::now()));
+                    let mut local = p;
+                    ScreenToClient(h, &mut local);
+                    let started = Instant::now();
+                    c.hold = Some((local, started));
+                    down = Some((h, p, started));
                 }
                 WM_MOUSEMOVE => {
                     if let Some((target, a, t)) = down {
@@ -1020,6 +1210,8 @@ unsafe fn run() {
                         if !moved && dx.abs().max(dy.abs()) < (4. * scale) as i32 {
                             continue;
                         }
+                        c.hold = None;
+                        InvalidateRect(h, std::ptr::null(), 0);
                         moved = true;
                         let elapsed = t.elapsed().as_millis();
                         let along = if app.corner & 1 == 0 { dx } else { -dx };
@@ -1056,11 +1248,18 @@ unsafe fn run() {
                     }
                 }
                 WM_LBUTTONUP => {
+                    c.hold = None;
+                    InvalidateRect(h, std::ptr::null(), 0);
                     ReleaseCapture();
                     if let Some((_, a, t)) = down.take() {
                         let scale = GetDpiForWindow(h).max(96) as f32 / 96.;
                         let (dx, dy) = (p.x - a.x, p.y - a.y);
-                        if app.g.moving {
+                        if c.pin && moved {
+                            let r = area(p);
+                            let (w, h) = pin_size(&c.f, r);
+                            c.x = (c.x as i32).clamp(r.left, (r.right - w).max(r.left)) as f32;
+                            c.y = (c.y as i32).clamp(r.top, (r.bottom - h).max(r.top)) as f32;
+                        } else if app.g.moving {
                             app.g.moving = false;
                             let r = area(p);
                             app.corner = snap(
@@ -1081,12 +1280,21 @@ unsafe fn run() {
                                     card.shift = (0, 0);
                                 }
                             }
-                        } else if flick {
+                        } else if flick
+                            || (!stacked
+                                && !c.pin
+                                && outward(
+                                    if app.corner & 1 == 0 { dx } else { -dx },
+                                    dy,
+                                    t.elapsed().as_millis(),
+                                    scale,
+                                ))
+                        {
                             flick = false;
                             c.x += c.shift.0 as f32;
                             c.shift = (0, 0);
                             if (if app.corner & 1 == 0 { dx } else { -dx }) as f32 >= 45. * scale {
-                                action = 11
+                                action = 24
                             }
                         } else if c.zoom {
                             c.zoom = false
@@ -1134,7 +1342,7 @@ unsafe fn run() {
                             c.alpha.saturating_sub(16).max(48)
                         };
                         SetLayeredWindowAttributes(h, 0, c.alpha, LWA_ALPHA);
-                    } else if app.expanded {
+                    } else if app.expanded && !c.pin {
                         app.offset = if up {
                             app.offset.saturating_sub(1)
                         } else {
@@ -1242,7 +1450,11 @@ unsafe fn run() {
                     warn("保存失败，暂不退出");
                 }
             }
-            11 | 15 => app.batch(idx, action == 15),
+            11 | 15 | 24 => {
+                app.batch(idx, action == 15);
+                let c = &mut app.cards[idx.unwrap()];
+                c.slide = action == 24 && c.closing.is_some();
+            }
             21 | 23 => {
                 let i = idx.unwrap();
                 let other = if action == 23 {
@@ -1261,7 +1473,13 @@ unsafe fn run() {
                 for c in &app.cards {
                     ShowWindow(c.h, SW_HIDE);
                 }
-                if let Some(f) = editor::open(&app.cards[i].f, other, false) {
+                let card = &app.cards[i];
+                let base = if other.is_some() {
+                    &card.f
+                } else {
+                    card.original.as_ref().unwrap_or(&card.f)
+                };
+                if let Some((f, layers)) = editor::open(base, other, false, &card.layers) {
                     let path = app.root.join(format!("BetterShot-{}.png", millis()));
                     if f.save(&path).is_ok() {
                         let c = &mut app.cards[i];
@@ -1271,7 +1489,9 @@ unsafe fn run() {
                         c.saved = false;
                         c.path = path;
                         c.surface = None;
-                        c.f = f;
+                        let old = std::mem::replace(&mut c.f, f);
+                        c.original.get_or_insert(old);
+                        c.layers = layers;
                         app.refresh();
                     } else {
                         warn("标注写入失败");
@@ -1296,12 +1516,7 @@ unsafe fn run() {
                 let c = &mut app.cards[idx.unwrap()];
                 c.zoom = !c.zoom;
             }
-            14 => {
-                let c = &mut app.cards[idx.unwrap()];
-                c.pin = !c.pin;
-                app.offset = 0;
-                app.refresh();
-            }
+            14 => app.toggle_pin(idx.unwrap()),
             _ => {}
         }
     }
@@ -1347,6 +1562,24 @@ unsafe fn smoke(a: &mut App) {
     }
     assert_ne!(a.cards[0].y, a.cards[1].y);
     let newest = a.cards[0].h;
+    a.toggle_pin(0);
+    for _ in 0..32 {
+        a.tick();
+    }
+    let mut pin: RECT = zeroed();
+    let mut ordinary: RECT = zeroed();
+    GetWindowRect(newest, &mut pin);
+    GetWindowRect(a.cards[1].h, &mut ordinary);
+    assert!(
+        pin.right <= ordinary.left
+            || pin.bottom <= ordinary.top
+            || pin.left >= ordinary.right
+            || pin.top >= ordinary.bottom
+    );
+    a.toggle_pin(0);
+    for _ in 0..32 {
+        a.tick();
+    }
     let mut upper: RECT = zeroed();
     let mut lower: RECT = zeroed();
     GetWindowRect(newest, &mut lower);
@@ -1405,7 +1638,6 @@ unsafe fn smoke(a: &mut App) {
     fs::write(a.dest.join("duplicate.png"), b"existing").unwrap();
     assert!(collision.save(&a.dest).is_err());
     assert_eq!(fs::read(a.dest.join("duplicate.png")).unwrap(), b"existing");
-    fs::remove_dir_all(&a.root).unwrap();
 }
 #[cfg(test)]
 mod tests {

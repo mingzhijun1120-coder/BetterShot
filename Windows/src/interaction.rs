@@ -110,6 +110,12 @@ impl App {
             null_mut()
         };
         if hover != g.hover {
+            if !g.hover.is_null() {
+                InvalidateRect(g.hover, std::ptr::null(), 0);
+            }
+            if !hover.is_null() {
+                InvalidateRect(hover, std::ptr::null(), 0);
+            }
             g.hover = hover;
             g.since = now;
         }
@@ -125,16 +131,16 @@ impl App {
             }
         }
         g.alt = alt;
-        if !pressed && g.opts & HOVER != 0 {
+        if !pressed && !self.hidden && g.opts & HOVER != 0 {
             if !hover.is_null()
                 && !self.expanded
-                && g.since.elapsed().as_millis() > 300
-                && self.cards.len() > 1
+                && g.since.elapsed().as_millis() >= 450
+                && self.cards.iter().any(|c| c.h == hover && !c.pin)
             {
                 self.expanded = true;
                 g.auto = true;
                 self.refresh();
-            } else if hover.is_null() && g.auto && g.since.elapsed().as_millis() > 750 {
+            } else if hover.is_null() && g.auto && g.since.elapsed().as_millis() >= 1200 {
                 self.expanded = false;
                 g.auto = false;
                 self.offset = 0;
