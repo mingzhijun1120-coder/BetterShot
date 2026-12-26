@@ -15,6 +15,8 @@ use windows_sys::{
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
 };
+mod interaction;
+use interaction::*;
 mod frame;
 use frame::*;
 fn wide(s: &str) -> Vec<u16> {
@@ -238,6 +240,7 @@ struct Card {
     alpha: u8,
     pin: bool,
     zoom: bool,
+    share: bool,
 }
 impl Card {
     unsafe fn new(f: Frame, path: PathBuf, p: POINT) -> Self {
@@ -259,6 +262,7 @@ impl Card {
             alpha: 255,
             pin: false,
             zoom: false,
+            share: false,
         }
     }
     unsafe fn paint(&self, badge: usize) {
@@ -283,6 +287,10 @@ impl Card {
         }
         fill(mem, rect(4, 4, 24, 24), 0xffffff);
         label(mem, rect(4, 4, 24, 24), "×", 0x333333);
+        if self.share {
+            fill(mem, rect(0, h - 34, w, 34), 0xffeded);
+            label(mem, rect(0, h - 34, w, 34), "LocalSend →", 0x993322);
+        }
         BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old);
         DeleteObject(bmp);
@@ -372,7 +380,7 @@ struct App {
     corner: usize,
     anchor: POINT,
     hidden: bool,
-    copy: bool,
+    g: Gestures,
     offset: usize,
 }
 impl App {
@@ -382,7 +390,7 @@ impl App {
             warn(&e.to_string());
             return;
         }
-        if self.copy {
+        if self.g.opts & COPY != 0 {
             f.copy(self.owner)
         }
         self.anchor = p;
@@ -416,6 +424,17 @@ impl App {
     unsafe fn tick(&mut self) {
         let r = area(self.anchor);
         let count = self.cards.iter().filter(|c| !c.pin).count();
+        let transit = self.g.transit.and_then(|t| {
+            let u = t.elapsed().as_secs_f32() / if self.hidden { 1.7 } else { 0.46 };
+            if u >= 1. {
+                self.g.transit = None;
+                None
+            } else {
+                let v = u * u * (3. - 2. * u);
+                Some((self.transit_target(), if self.hidden { v } else { 1. - v }))
+            }
+        });
+        let wobble = self.wobble(self.g.hover);
         let mut n = 0;
         let mut done = vec![];
         for (i, c) in self.cards.iter_mut().enumerate() {
@@ -491,7 +510,22 @@ impl App {
                 x = c.x as _;
                 y = c.y as _;
             }
-            if self.hidden || !visible {
+            if let Some((p, u)) = transit {
+                if !c.pin {
+                    x += ((p.x - x) as f32 * u) as i32;
+                    y += ((p.y - y) as f32 * u) as i32;
+                    w = (w as f32 * (1. - u)) as i32;
+                    h = (h as f32 * (1. - u)) as i32;
+                    alpha = (alpha as f32 * (1. - u)) as u8;
+                }
+            } else if c.h == self.g.hover && !c.pin {
+                x += wobble;
+            }
+            if self.g.full
+                || self.g.opts & GAME != 0
+                || (self.hidden && transit.is_none() && !c.pin)
+                || !visible
+            {
                 if IsWindowVisible(c.h) != 0 {
                     ShowWindow(c.h, SW_HIDE);
                 }
@@ -588,6 +622,12 @@ unsafe fn run() {
     RegisterClassW(&wc);
     let owner = window(0);
     assert!(!owner.is_null());
+    let prefs = root.join("options");
+    let opts = fs::read(&prefs)
+        .unwrap_or_default()
+        .first()
+        .copied()
+        .unwrap_or(0);
     let mut app = App {
         owner,
         dest: folder(&root),
@@ -598,7 +638,7 @@ unsafe fn run() {
         corner: 0,
         anchor: cursor(),
         hidden: false,
-        copy: false,
+        g: Gestures::new(opts),
         offset: 0,
     };
 
@@ -631,7 +671,7 @@ unsafe fn run() {
         .and_then(|v| v.first().copied())
         .filter(u8::is_ascii_uppercase)
         .unwrap_or(b'S');
-    if !hot(owner, key) {
+    if opts & GAME == 0 && !hot(owner, key) {
         warn("快捷键冲突，请在托盘左键菜单更换。")
     }
     AddClipboardFormatListener(owner);
@@ -647,9 +687,12 @@ unsafe fn run() {
         let idx = app.cards.iter().position(|c| c.h == h);
         let mut action = 0;
         if msg == WM_TIMER {
+            if app.gestures(down.is_some()) {
+                app.capture();
+            }
             app.tick();
             if let Some((h, _, t)) = down {
-                if t.elapsed().as_millis() > 550 {
+                if !app.g.moving && t.elapsed().as_millis() > 550 {
                     if let Some(c) = app.cards.iter_mut().find(|c| c.h == h) {
                         c.zoom = true;
                     }
@@ -669,7 +712,7 @@ unsafe fn run() {
         }
         if msg == WM_CLIPBOARDUPDATE + 100 {
             let next = GetClipboardSequenceNumber();
-            if seq != next {
+            if seq != next && app.g.opts & GAME == 0 {
                 seq = next;
                 if let Some(f) = clipboard() {
                     if last
@@ -683,7 +726,7 @@ unsafe fn run() {
             }
             continue;
         }
-        if msg == WM_HOTKEY {
+        if msg == WM_HOTKEY && app.g.opts & GAME == 0 {
             action = 1
         } else if msg == TRAY + 100 {
             if m.lParam as u32 == WM_RBUTTONUP {
@@ -698,14 +741,11 @@ unsafe fn run() {
                         (2, "更改截图快捷键"),
                         (3, "选择保存文件夹…"),
                         (4, "打开保存文件夹"),
-                        (
-                            5,
-                            if app.copy {
-                                "✓ 自动拷贝"
-                            } else {
-                                "自动拷贝"
-                            },
-                        ),
+                        (5, &option(app.g.opts, COPY, "自动拷贝")),
+                        (16, &option(app.g.opts, HOVER, "悬停展开")),
+                        (17, &option(app.g.opts, CTRL, "双击 Ctrl 截图")),
+                        (18, &option(app.g.opts, GAME, "游戏模式 · 暂停截图与悬浮窗")),
+                        (19, &option(app.g.opts, START, "登录时启动")),
                         (0, ""),
                         (6, "显示 / 隐藏截图"),
                         (7, "展开 / 堆叠"),
@@ -717,6 +757,7 @@ unsafe fn run() {
                 );
             }
         } else if let Some(i) = idx {
+            let multiple = app.cards.len() > 1;
             let c = &mut app.cards[i];
             match msg {
                 WM_LBUTTONDOWN => {
@@ -726,10 +767,22 @@ unsafe fn run() {
                 WM_MOUSEMOVE => {
                     if let Some((target, a, t)) = down {
                         if target == h && ((a.x - p.x).abs() > 9 || (a.y - p.y).abs() > 9) {
-                            if c.pin {
+                            if !app.expanded
+                                && multiple
+                                && !c.pin
+                                && (app.g.moving || t.elapsed().as_millis() < 420)
+                                && (p.x - a.x).abs().max((p.y - a.y).abs()) > 16
+                            {
+                                app.g.moving = true;
+                                let r = area(p);
+                                app.anchor = p;
+                                app.corner = usize::from(p.x < (r.left + r.right) / 2)
+                                    + 2 * usize::from(p.y < (r.top + r.bottom) / 2);
+                            } else if c.pin {
                                 c.x += (p.x - a.x) as f32;
                                 c.y += (p.y - a.y) as f32;
                                 down = Some((h, p, t));
+                                app.g.moving = true;
                             } else if (app.corner & 1 == 0 && p.x - a.x > 24)
                                 || (app.corner & 1 != 0 && a.x - p.x > 24)
                             {
@@ -740,15 +793,7 @@ unsafe fn run() {
                                 ReleaseCapture();
                                 down = None;
                                 c.zoom = false;
-                                if !app.expanded
-                                    && app.cards.len() > 1
-                                    && t.elapsed().as_millis() < 420
-                                {
-                                    let r = area(p);
-                                    app.anchor = p;
-                                    app.corner = usize::from(p.x < (r.left + r.right) / 2)
-                                        + 2 * usize::from(p.y < (r.top + r.bottom) / 2);
-                                } else if drag(h, &app.cards[i].path).is_err() {
+                                if drag(h, &app.cards[i].path).is_err() {
                                     warn("无法开始文件拖放");
                                 }
                             }
@@ -758,7 +803,12 @@ unsafe fn run() {
                 WM_LBUTTONUP => {
                     ReleaseCapture();
                     if let Some((_, _, t)) = down.take() {
-                        if c.zoom {
+                        if c.share {
+                            action = 20;
+                            c.share = false;
+                        } else if app.g.moving {
+                            app.g.moving = false;
+                        } else if c.zoom {
                             c.zoom = false;
                         } else if t.elapsed().as_millis() < 550 {
                             let mut pt = p;
@@ -776,6 +826,7 @@ unsafe fn run() {
                         owner,
                         &[
                             (12, "复制图片"),
+                            (20, "LocalSend 选择设备…"),
                             (13, "预览 / 返回"),
                             (14, "钉图 / 取消钉图"),
                             (0, ""),
@@ -851,9 +902,35 @@ unsafe fn run() {
                     .arg(&app.dest)
                     .spawn();
             }
-            5 => app.copy = !app.copy,
-            6 => app.hidden = !app.hidden,
+            5 | 16..=19 => {
+                let bit = match action {
+                    5 => COPY,
+                    16 => HOVER,
+                    17 => CTRL,
+                    18 => GAME,
+                    _ => START,
+                };
+                if bit != START || startup(app.g.opts & START == 0) {
+                    app.g.opts ^= bit;
+                    let _ = fs::write(&prefs, [app.g.opts]);
+                    if bit == GAME {
+                        if app.g.opts & GAME != 0 {
+                            UnregisterHotKey(owner, 1);
+                        } else if !hot(owner, key) {
+                            warn("快捷键被占用")
+                        }
+                    }
+                } else {
+                    warn("开机启动设置失败")
+                }
+            }
+            20 => send(&app.cards[idx.unwrap()].path),
+            6 => {
+                app.hidden = !app.hidden;
+                app.g.transit = Some(Instant::now());
+            }
             7 => {
+                app.g.auto = false;
                 app.expanded = !app.expanded;
                 app.offset = 0;
                 app.refresh();
