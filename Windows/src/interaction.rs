@@ -27,23 +27,6 @@ pub fn startup(enable: bool) -> bool {
     }
     c.status().is_ok_and(|s| s.success())
 }
-pub fn send(path: &Path) {
-    for base in ["ProgramFiles", "LOCALAPPDATA"] {
-        if let Some(dir) = std::env::var_os(base) {
-            let bin = PathBuf::from(dir)
-                .join(if base == "ProgramFiles" {
-                    "LocalSend"
-                } else {
-                    "Programs/LocalSend"
-                })
-                .join("localsend_app.exe");
-            if bin.is_file() && std::process::Command::new(bin).arg(path).spawn().is_ok() {
-                return;
-            }
-        }
-    }
-    unsafe { warn("请安装 LocalSend，然后在发送页选择接收设备。") }
-}
 unsafe fn fullscreen() -> bool {
     let h = GetForegroundWindow();
     if h.is_null() || h == GetDesktopWindow() || h == GetShellWindow() {
