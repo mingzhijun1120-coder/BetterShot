@@ -218,12 +218,7 @@ const TOOLS: [(usize, &str); 15] = [
     (6, "取消"),
     (5, "完成"),
 ];
-pub unsafe fn open(
-    base: &Frame,
-    other: Option<&Frame>,
-    test: bool,
-    initial: &[Layer],
-) -> Option<(Frame, Vec<Layer>)> {
+pub unsafe fn open(base: &Frame, test: bool, initial: &[Layer]) -> Option<(Frame, Vec<Layer>)> {
     let a = area(cursor());
     let win = window(0);
     SetWindowPos(
@@ -239,11 +234,7 @@ pub unsafe fn open(
     let px = |v: i32| (v as f32 * dpi).round() as i32;
     let maxw = ((a.right - a.left) as f32 * 0.78) as i32;
     let maxh = ((a.bottom - a.top) as f32 * 0.78) as i32;
-    let w = if other.is_some() {
-        maxw
-    } else {
-        (base.w + px(32)).max(px(840)).min(maxw)
-    };
+    let w = (base.w + px(32)).max(px(840)).min(maxw);
     let cols = if w < px(750) { 8 } else { 15 };
     let row = px(46);
     let bar = if cols == 8 { 2 * row } else { row };
@@ -256,11 +247,7 @@ pub unsafe fn open(
             px(32),
         )
     };
-    let h = if other.is_some() {
-        maxh
-    } else {
-        (base.h + bar + px(32)).max(px(268) + bar).min(maxh)
-    };
+    let h = (base.h + bar + px(32)).max(px(268) + bar).min(maxh);
     SetWindowPos(
         win,
         HWND_TOPMOST,
@@ -316,15 +303,7 @@ pub unsafe fn open(
     let mut active = None;
     let mut start: Option<(POINT, Option<Layer>)> = None;
     let mut m: MSG = zeroed();
-    let viewport = fit(
-        base,
-        rect(
-            12,
-            bar + 12,
-            if other.is_some() { w / 2 - 20 } else { w - 24 },
-            h - bar - 24,
-        ),
-    );
+    let viewport = fit(base, rect(12, bar + 12, w - 24, h - bar - 24));
     let mut preview = render(base, &layers);
     let mut dirty = true;
     if test {
@@ -358,16 +337,7 @@ pub unsafe fn open(
             fill(back, rect(0, 0, w, h), 0xf4f3f2);
             fill(back, rect(0, 0, w, bar), 0xfdfdfd);
             preview.draw(back, viewport);
-            if let Some(right) = other {
-                let v = fit(right, rect(w / 2 + 8, bar + 12, w / 2 - 20, h - bar - 24));
-                right.draw(back, v);
-                label(
-                    back,
-                    rect(0, 0, w, 48),
-                    "双图对照     ·     单击或 Esc 返回",
-                    0x403020,
-                );
-            } else {
+            {
                 for (i, &(tool, caption)) in TOOLS.iter().enumerate() {
                     let r = button(i as i32);
                     if tool == 13 || tool == 14 {
@@ -441,9 +411,6 @@ pub unsafe fn open(
         let undo =
             m.message == WM_KEYDOWN && m.wParam == 90 && GetAsyncKeyState(VK_CONTROL as _) < 0;
         if undo || m.message == WM_LBUTTONDOWN {
-            if other.is_some() {
-                break None;
-            }
             read_edit(edit, &mut layers, &mut active);
             SetFocus(win);
             let button = if undo {
@@ -656,8 +623,8 @@ pub unsafe fn check() {
     assert_ne!(img.data, f.data);
     let result = recognize(&img);
     assert_eq!(result.unwrap(), "BetterShot");
-    assert_ne!(open(&f, None, true, &[]).unwrap().0.data, f.data);
-    assert!(open(&f, Some(&img), true, &[]).is_none());
+    assert_ne!(open(&f, true, &[]).unwrap().0.data, f.data);
+    compare::show(&[&f, &img], true);
 }
 #[test]
 fn blur() {

@@ -20,6 +20,7 @@ use interaction::*;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU};
 mod compositor;
 use compositor::PAD;
+mod compare;
 mod editor;
 mod frame;
 use frame::*;
@@ -131,7 +132,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
                 HTTRANSPARENT as _
             }
         }
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as _,
+        WM_MOUSEACTIVATE if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0 => {
+            MA_NOACTIVATE as _
+        }
         WM_PAINT => {
             ValidateRect(h, std::ptr::null());
             PostMessageW(h, PAINT, 0, 0);
@@ -377,6 +380,7 @@ struct Card {
     hold: Option<(POINT, Instant)>,
     path: PathBuf,
     saved: bool,
+    backing: Option<PathBuf>,
     x: f32,
     y: f32,
     closing: Option<(Instant, bool)>,
@@ -404,6 +408,7 @@ impl Card {
             arrival: None,
             hold: None,
             saved: false,
+            backing: None,
             x: p.x as _,
             y: p.y as _,
             closing: None,
@@ -503,6 +508,19 @@ impl Card {
         DeleteDC(mem);
     }
     fn save(&mut self, dest: &Path) -> std::io::Result<()> {
+        if let Some(original) = self.backing.take() {
+            if original.is_file()
+                && fs::read(&original)
+                    .ok()
+                    .zip(fs::read(&self.path).ok())
+                    .is_some_and(|(a, b)| a == b)
+            {
+                fs::remove_file(&self.path)?;
+                self.path = original;
+                self.saved = true;
+                return Ok(());
+            }
+        }
         if self.saved && self.path.is_file() {
             return Ok(());
         }
@@ -586,6 +604,31 @@ fn open_folder(dir: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+unsafe fn file_action(path: &Path, reveal: bool) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    if !path.is_file() {
+        return false;
+    }
+    let raw: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    if !reveal {
+        return ShellExecuteW(
+            null_mut(),
+            w!("open"),
+            raw.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        ) as usize
+            > 32;
+    }
+    let id = ILCreateFromPathW(raw.as_ptr());
+    if id.is_null() {
+        return false;
+    }
+    let ok = SHOpenFolderAndSelectItems(id, 0, std::ptr::null(), 0) >= 0;
+    ILFree(id);
+    ok
+}
 fn folder(root: &Path) -> PathBuf {
     fs::read_to_string(root.join("folder.txt"))
         .ok()
@@ -621,7 +664,7 @@ struct App {
     root: PathBuf,
     dest: PathBuf,
     cards: Vec<Card>,
-    closed: Vec<Card>,
+    closed: Vec<Vec<PathBuf>>,
     expanded: bool,
     corner: usize,
     anchor: POINT,
@@ -658,14 +701,44 @@ impl App {
         if self.cards.iter().any(|c| c.closing.is_some()) {
             return;
         }
+        let Some(batch) = self.closed.pop() else {
+            return;
+        };
         self.hidden = false;
+        self.g.transit = None;
         self.page = 0;
         self.offset = 0;
         self.g.manual(false);
-        for mut c in self.closed.drain(..) {
-            c.zoom = false;
-            c.slide = false;
+        let mut failed = vec![];
+        for source in batch {
+            let Some(f) = Frame::load_cache(&source) else {
+                if source.exists() {
+                    failed.push(source)
+                }
+                continue;
+            };
+            let path = self.root.join(source.file_name().unwrap());
+            let copied = (|| -> std::io::Result<()> {
+                let mut src = fs::File::open(&source)?;
+                let mut out = fs::File::create_new(&path)?;
+                if let Err(e) = std::io::copy(&mut src, &mut out).and_then(|_| out.sync_all()) {
+                    drop(out);
+                    let _ = fs::remove_file(&path);
+                    return Err(e);
+                }
+                Ok(())
+            })();
+            if copied.is_err() {
+                failed.push(source);
+                continue;
+            }
+            let mut c = Card::new(f, path, self.anchor);
+            c.backing = Some(source);
             self.cards.insert(0, c);
+        }
+        if !failed.is_empty() {
+            self.closed.push(failed);
+            warn("部分截图无法恢复，已保留记录供重试。");
         }
         self.refresh();
     }
@@ -986,26 +1059,22 @@ impl App {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
+        let mut batch = Vec::new();
         for i in done.into_iter().rev() {
             let mut c = self.cards.remove(i);
-            ShowWindow(c.h, SW_HIDE);
-            if c.closing.take().unwrap().1 {
-                DestroyWindow(c.h);
-            } else {
-                c.surface = None;
-                self.closed.push(c)
+            DestroyWindow(c.h);
+            if !c.closing.take().unwrap().1 {
+                batch.push(c.path);
             }
             self.refresh();
+        }
+        if !batch.is_empty() {
+            self.closed.push(batch);
         }
     }
     unsafe fn batch(&mut self, idx: Option<usize>, delete: bool) {
         if self.cards.iter().any(|c| c.closing.is_some()) {
             return;
-        }
-        if !delete && !self.cards.is_empty() {
-            for c in self.closed.drain(..) {
-                DestroyWindow(c.h);
-            }
         }
         for (i, c) in self.cards.iter_mut().enumerate() {
             if idx.is_none_or(|j| j == i) {
@@ -1201,7 +1270,7 @@ unsafe fn run() {
         if test {
             assert!(deadline.elapsed().as_secs() < 4, "message loop starved");
             if app.cards.is_empty() {
-                assert_eq!(app.closed.len(), 2);
+                assert_eq!(app.closed.last().unwrap().len(), 2);
                 fs::remove_dir_all(&app.root).unwrap();
                 break;
             }
@@ -1357,10 +1426,24 @@ unsafe fn run() {
                         (18, &option(app.g.opts, GAME, "游戏模式 · 暂停截图与悬浮窗")),
                         (19, &option(app.g.opts, START, "登录时启动")),
                         (0, ""),
-                        (6, "显示 / 隐藏截图"),
-                        (7, "展开 / 堆叠"),
+                        (
+                            6,
+                            if app.hidden {
+                                "显示全部截图"
+                            } else {
+                                "隐藏全部截图"
+                            },
+                        ),
+                        (
+                            7,
+                            &format!(
+                                "{}全部截图（{} 张）",
+                                if app.expanded { "收起" } else { "展开" },
+                                app.cards.iter().filter(|c| !c.pin).count()
+                            ),
+                        ),
                         (8, "关闭全部并保存"),
-                        (9, "恢复上次关闭"),
+                        (9, &format!("恢复刚关闭的截图（{} 批）", app.closed.len())),
                         (0, ""),
                         (10, "退出并保存"),
                     ],
@@ -1513,18 +1596,21 @@ unsafe fn run() {
                     action = menu(
                         owner,
                         &[
+                            (26, "打开"),
+                            (27, "在资源管理器中显示"),
+                            (0, ""),
                             (12, "复制图片"),
                             (21, "标注…"),
                             (22, "识别文字并复制"),
                             (23, "与另一张对照"),
                             (20, "LocalSend 选择设备…"),
-                            (13, "预览 / 返回"),
-                            (14, "钉图 / 取消钉图"),
+                            (13, if c.zoom { "返回缩略图" } else { "预览" }),
+                            (14, if c.pin { "取消钉图" } else { "钉图" }),
                             (0, ""),
                             (11, "关闭并保存"),
                             (15, "移到回收站"),
                             (8, "关闭全部并保存"),
-                            (9, "恢复上次关闭"),
+                            (9, &format!("恢复刚关闭的截图（{} 批）", app.closed.len())),
                         ],
                     )
                 }
@@ -1667,16 +1753,7 @@ unsafe fn run() {
             }
             21 | 23 => {
                 let i = idx.unwrap();
-                let other = if action == 23 {
-                    app.cards
-                        .iter()
-                        .enumerate()
-                        .find(|(j, _)| *j != i)
-                        .map(|(_, c)| &c.f)
-                } else {
-                    None
-                };
-                if action == 23 && other.is_none() {
+                if action == 23 && app.cards.len() < 2 {
                     warn("请先截取两张图片");
                     continue;
                 }
@@ -1684,12 +1761,20 @@ unsafe fn run() {
                     ShowWindow(c.h, SW_HIDE);
                 }
                 let card = &app.cards[i];
-                let base = if other.is_some() {
-                    &card.f
-                } else {
-                    card.original.as_ref().unwrap_or(&card.f)
-                };
-                if let Some((f, layers)) = editor::open(base, other, false, &card.layers) {
+                if action == 23 {
+                    let mut images = vec![&card.f];
+                    images.extend(
+                        app.cards
+                            .iter()
+                            .enumerate()
+                            .filter(|(j, c)| *j != i && c.closing.is_none())
+                            .map(|(_, c)| &c.f),
+                    );
+                    compare::show(&images, false);
+                    continue;
+                }
+                let base = card.original.as_ref().unwrap_or(&card.f);
+                if let Some((f, layers)) = editor::open(base, false, &card.layers) {
                     let path = app.root.join(format!("BetterShot-{}.png", millis()));
                     if f.save(&path).is_ok() {
                         let c = &mut app.cards[i];
@@ -1697,6 +1782,7 @@ unsafe fn run() {
                             let _ = fs::remove_file(&c.path);
                         }
                         c.saved = false;
+                        c.backing = None;
                         c.path = path;
                         c.surface = None;
                         let old = std::mem::replace(&mut c.f, f);
@@ -1721,6 +1807,11 @@ unsafe fn run() {
                 Ok(_) => warn("未识别到文字"),
                 Err(e) => warn(&format!("OCR 失败，请检查 Windows 语言包。{e}")),
             },
+            26 | 27 => {
+                if !file_action(&app.cards[idx.unwrap()].path, action == 27) {
+                    warn("无法打开此截图，请检查文件是否仍然存在。");
+                }
+            }
             12 => app.cards[idx.unwrap()].f.copy(owner),
             13 => {
                 let c = &mut app.cards[idx.unwrap()];
@@ -1837,13 +1928,17 @@ unsafe fn smoke(a: &mut App) {
         a.tick();
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
-    assert_eq!(a.closed.len(), 2);
+    assert_eq!(a.closed.len(), 1);
+    assert_eq!(a.closed[0].len(), 2);
     assert_eq!(fs::read_dir(&a.dest).unwrap().count(), 2);
-    for c in &a.closed {
-        assert!(c.path.is_file());
+    for path in &a.closed[0] {
+        assert!(path.is_file());
     }
+    let newest_path = a.closed[0][1].clone();
     a.restore();
-    assert_eq!(newest, a.cards[0].h);
+    assert_eq!(a.cards[0].backing.as_ref(), Some(&newest_path));
+    assert!(a.cards[0].path.starts_with(&a.root) && !a.cards[0].path.starts_with(&a.dest));
+    let newest = a.cards[0].h;
     a.tick();
     assert_eq!(a.cards.len(), 2);
     assert_ne!(IsWindowVisible(a.cards[0].h), 0);
@@ -1866,6 +1961,21 @@ unsafe fn smoke(a: &mut App) {
         recycle(&path).unwrap();
         assert!(!path.exists());
     }
+    for _ in 0..2 {
+        a.batch(Some(0), false);
+        for c in &mut a.cards {
+            if let Some((t, _)) = &mut c.closing {
+                *t -= std::time::Duration::from_secs(1);
+            }
+        }
+        a.tick();
+    }
+    assert_eq!(a.closed.len(), 2);
+    a.restore();
+    a.restore();
+    assert_eq!(a.cards.len(), 2);
+    assert_eq!(a.cards[0].backing.as_ref(), Some(&newest_path));
+    assert_eq!(fs::read_dir(&a.dest).unwrap().count(), 2);
     let mut collision = Card::new(sample(), a.root.join("duplicate.png"), cursor());
     fs::write(&collision.path, b"new").unwrap();
     fs::write(a.dest.join("duplicate.png"), b"existing").unwrap();
