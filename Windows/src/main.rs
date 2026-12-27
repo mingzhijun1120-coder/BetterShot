@@ -17,7 +17,10 @@ use windows_sys::{
 };
 mod interaction;
 use interaction::*;
-use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU};
+mod native;
+mod popup;
+mod toolbar;
+use popup::menu;
 mod compositor;
 mod timing;
 use compositor::PAD;
@@ -64,58 +67,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
         return 0;
     }
     match m {
-        WM_MEASUREITEM if a == 0 && b != 0 => {
-            let row = &mut *(b as *mut MEASUREITEMSTRUCT);
-            let dpi = GetDpiForWindow(h).max(96);
-            row.itemWidth = 238 * dpi / 96;
-            row.itemHeight = 31 * dpi / 96;
-            1
-        }
-        WM_DRAWITEM if a == 0 && b != 0 => {
-            let row = &*(b as *const DRAWITEMSTRUCT);
-            if row.CtlType != ODT_MENU || row.itemData == 0 {
-                return 0;
-            }
-            let mut r = row.rcItem;
-            let dc = row.hDC;
-            let selected = row.itemState & ODS_SELECTED != 0;
-            fill(dc, r, 0xffffff);
-            if selected {
-                InflateRect(&mut r, -3, -1);
-                pill(dc, r, 0xfde7d6);
-            }
-            let dpi = GetDpiForWindow(h).max(96) as i32;
-            let font = CreateFontW(
-                -15 * dpi / 96,
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                w!("Microsoft YaHei UI"),
-            );
-            let old = SelectObject(dc, font);
-            SetBkMode(dc, TRANSPARENT as _);
-            SetTextColor(dc, if row.itemID == 15 { 0x3535cd } else { 0x32261e });
-            r.left = row.rcItem.left + 15 * dpi / 96;
-            DrawTextW(
-                dc,
-                row.itemData as *const u16,
-                -1,
-                &mut r,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            SelectObject(dc, old);
-            DeleteObject(font);
-            1
-        }
         WM_SETTINGCHANGE => {
             PostMessageW(h, WM_APP + 12, 0, 0);
             0
@@ -182,33 +133,6 @@ unsafe fn window(extra: u32) -> HWND {
         null_mut(),
     )
 }
-unsafe fn menu(owner: HWND, items: &[(usize, &str)]) -> i32 {
-    let menu = CreatePopupMenu();
-    // Keep the UTF-16 buffers alive until TrackPopupMenu returns.
-    let labels: Vec<_> = items.iter().map(|(_, s)| wide(s)).collect();
-    for (&(id, _), s) in items.iter().zip(&labels) {
-        AppendMenuW(
-            menu,
-            if id == 0 { MF_SEPARATOR } else { MF_OWNERDRAW },
-            id,
-            s.as_ptr(),
-        );
-    }
-    let p = cursor();
-    SetForegroundWindow(owner);
-    let id = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON,
-        p.x,
-        p.y,
-        0,
-        owner,
-        std::ptr::null(),
-    );
-    DestroyMenu(menu);
-    PostMessageW(owner, WM_NULL, 0, 0);
-    id
-}
 unsafe fn pill(dc: HDC, r: RECT, c: u32) {
     let b = CreateSolidBrush(c);
     let prev = SelectObject(dc, b);
@@ -235,7 +159,7 @@ unsafe fn label(dc: HDC, r: RECT, s: &str, c: u32) {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 }
-unsafe fn select(test: bool) -> Option<(Frame, RECT)> {
+unsafe fn select(test: bool, click_only: bool) -> Option<(Frame, RECT)> {
     let desk = rect(
         GetSystemMetrics(SM_XVIRTUALSCREEN),
         GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -277,8 +201,12 @@ unsafe fn select(test: bool) -> Option<(Frame, RECT)> {
     SetTimer(h, 90, 30, None);
     if test {
         PostMessageW(h, WM_LBUTTONDOWN, 1, 10 | (10 << 16));
-        PostMessageW(h, WM_MOUSEMOVE, 1, 110 | (70 << 16));
-        PostMessageW(h, WM_LBUTTONUP, 0, 110 | (70 << 16));
+        if click_only {
+            PostMessageW(h, WM_LBUTTONUP, 0, 10 | (10 << 16));
+        } else {
+            PostMessageW(h, WM_MOUSEMOVE, 1, 110 | (70 << 16));
+            PostMessageW(h, WM_LBUTTONUP, 0, 110 | (70 << 16));
+        }
     }
     // Cache the dimmed virtual desktop and reuse both DCs throughout selection.
     let dc = GetDC(h);
@@ -339,8 +267,7 @@ unsafe fn select(test: bool) -> Option<(Frame, RECT)> {
             ));
         }
         if m.message == WM_LBUTTONUP {
-            start = None;
-            ReleaseCapture();
+            break None;
         }
         if matches!(m.message, PAINT | WM_MOUSEMOVE | WM_LBUTTONDOWN) {
             SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
@@ -381,7 +308,7 @@ unsafe fn select(test: bool) -> Option<(Frame, RECT)> {
                 label(
                     mem,
                     rect(p.x - 135, p.y + 20, 270, 32),
-                    "拖动框选 · Esc 取消",
+                    "拖动框选 · 单击取消",
                     0xffffff,
                 );
             }
@@ -934,7 +861,7 @@ impl App {
     unsafe fn capture(&mut self) {
         // Freeze what was actually visible, including pins and floating cards.
         DwmFlush();
-        if let Some((f, r)) = select(false) {
+        if let Some((f, r)) = select(false, false) {
             let n = self.cards.len();
             self.add(
                 f,
@@ -969,6 +896,24 @@ impl App {
             }
         });
 
+        // offset is the number of newest shots skipped while scrolling back.
+        self.offset = self.offset.min(count.saturating_sub(1));
+        let end = count - self.offset;
+        let mut first = 0;
+        if self.expanded && count > 1 {
+            let sizes: Vec<_> = self
+                .cards
+                .iter()
+                .filter(|c| !c.pin)
+                .rev()
+                .take(end)
+                .map(|c| {
+                    let scale = GetDpiForWindow(c.h).max(96) as f32 / 96.;
+                    card_size(&c.f, scale)
+                })
+                .collect();
+            first = visible_start(&sizes, r.right - r.left, r.bottom - r.top);
+        }
         let mut n = 0;
         let (mut col, mut used, mut widest) = (0, 0, 0);
         let mut done = vec![];
@@ -979,7 +924,10 @@ impl App {
             self.g.stack_clock = Default::default();
             0.
         };
-        for (i, c) in self.cards.iter_mut().enumerate() {
+        let len = self.cards.len();
+        for k in 0..len {
+            let i = if self.expanded { len - 1 - k } else { k };
+            let c = &mut self.cards[i];
             let mut bounds: RECT = zeroed();
             GetWindowRect(c.h, &mut bounds);
             InflateRect(&mut bounds, -PAD, -PAD);
@@ -1003,17 +951,22 @@ impl App {
                 InvalidateRect(c.h, std::ptr::null(), 0);
             }
             c.front = front;
-            let mut visible = c.pin || if compact { j < 3 } else { j >= self.offset };
-            let mut k = (220. * scale / c.f.w.max(c.f.h) as f32).min(1.);
-            if c.zoom {
-                k = ((r.right - r.left) as f32 * 0.65 / c.f.w as f32)
-                    .min((r.bottom - r.top) as f32 * 0.7 / c.f.h as f32);
+            let mut visible = c.pin
+                || if compact {
+                    j < 3
+                } else {
+                    (first..end).contains(&j)
+                };
+            let (mut w, mut h, mut margin, gap) = card_size(&c.f, scale);
+            if compact {
+                margin = (18. * scale).round() as i32;
             }
-            let mut w = (c.f.w as f32 * k).max(60. * scale).round() as i32;
-            let mut h = (c.f.h as f32 * k).max(48. * scale).round() as i32;
-            // Mac layout includes two 18pt transparent margins around a card.
-            let margin = (if compact { 18. } else { 36. } * scale).round() as i32;
-            let gap = (46. * scale).round() as i32;
+            if c.zoom {
+                let k = ((r.right - r.left) as f32 * 0.65 / c.f.w as f32)
+                    .min((r.bottom - r.top) as f32 * 0.7 / c.f.h as f32);
+                w = (c.f.w as f32 * k).round().max(1.) as i32;
+                h = (c.f.h as f32 * k).round().max(1.) as i32;
+            }
             let (mut dx, mut dy) = (0, 0);
             if compact {
                 w = (86. * scale).round() as i32;
@@ -1185,6 +1138,7 @@ impl App {
                 || (self.hidden && transit.is_none() && !c.pin)
                 || !visible
             {
+                c.transitioning = false;
                 if IsWindowVisible(c.h) != 0 {
                     ShowWindow(c.h, SW_HIDE);
                 }
@@ -1197,7 +1151,7 @@ impl App {
                 || transit.is_some() && !c.pin;
             c.transitioning = changing;
             if changing {
-                if !shown && !c.pin && j == 0 {
+                if !shown && !c.pin && (j == 0 || self.expanded) {
                     top = c.h;
                 }
                 if compositor::transition(c.h, &c.f, [x, y, w.max(1), h.max(1)], alpha, scale) {
@@ -1219,7 +1173,7 @@ impl App {
                 || IsWindowVisible(c.h) == 0
                 || c.closing.is_some()
             {
-                if !c.pin && j == 0 && IsWindowVisible(c.h) == 0 {
+                if !c.pin && (j == 0 || self.expanded) && !shown {
                     top = c.h;
                 }
                 if !shown
@@ -1249,6 +1203,15 @@ impl App {
                 }
             }
         }
+        if !self.expanded && !top.is_null() {
+            if let Some(c) = self
+                .cards
+                .iter()
+                .find(|c| c.front && IsWindowVisible(c.h) != 0)
+            {
+                top = c.h;
+            }
+        }
         if !top.is_null() {
             SetWindowPos(
                 top,
@@ -1261,6 +1224,7 @@ impl App {
             );
         }
         let mut batch = Vec::new();
+        done.sort_unstable();
         for i in done.into_iter().rev() {
             let mut c = self.cards.remove(i);
             DestroyWindow(c.h);
@@ -1303,6 +1267,33 @@ fn pin_size(f: &Frame, r: RECT) -> (i32, i32) {
         ((f.w as f32 * k).round() as i32 + 8).max(64),
         ((f.h as f32 * k).round() as i32 + 8).max(40),
     )
+}
+fn card_size(f: &Frame, scale: f32) -> (i32, i32, i32, i32) {
+    let k = (220. * scale / f.w.max(f.h) as f32).min(1.);
+    (
+        (f.w as f32 * k).max(60. * scale).round() as i32,
+        (f.h as f32 * k).max(48. * scale).round() as i32,
+        (36. * scale).round() as i32,
+        (46. * scale).round() as i32,
+    )
+}
+fn visible_start(sizes: &[(i32, i32, i32, i32)], width: i32, height: i32) -> usize {
+    for first in 0..sizes.len() {
+        let (mut used, mut widest, mut col) = (0, 0, 0);
+        if sizes[first..].iter().all(|&(w, h, margin, gap)| {
+            if used > 0 && used + h > height - 2 * margin {
+                col += widest + gap;
+                widest = 0;
+                used = 0;
+            }
+            widest = widest.max(w);
+            used += h + gap;
+            col + w <= width - 2 * margin
+        }) {
+            return first;
+        }
+    }
+    sizes.len().saturating_sub(1)
 }
 // The macOS 106 x 90 stack is anchored as a unit. Coordinates here are
 // distances to the active work-area edges, excluding the 18pt screen margin.
@@ -1415,7 +1406,7 @@ unsafe fn run() {
     tray.uID = 1;
     tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     tray.uCallbackMessage = TRAY;
-    tray.hIcon = LoadIconW(wc.hInstance, 1 as _);
+    tray.hIcon = native::tray_icon(wc.hInstance, owner);
     tray.szTip[..11].copy_from_slice(&wide("BetterShot"));
     if Shell_NotifyIconW(NIM_ADD, &tray) == 0 {
         assert!(!test);
@@ -1462,15 +1453,36 @@ unsafe fn run() {
     }
     let deadline = Instant::now();
     let mut seq = GetClipboardSequenceNumber();
-    SetTimer(owner, 1, 16, None);
+    SetTimer(owner, 1, 15, None);
     let mut m: MSG = zeroed();
     let mut down: Option<(HWND, POINT, Instant)> = None;
+    let mut space = native::Space::default();
+    let mut space_preview: Option<(HWND, Instant)> = None;
     let mut click: Option<Instant> = None;
     let mut flick = false;
     let mut moved = false;
     let mut pending: Option<ClipRequest> = None;
     let mut recent = Recent::default();
-    while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+    loop {
+        // A low-priority WM_TIMER alone can miss a refresh when multiple cards repaint.
+        let running = app.cards.iter().any(|c| c.transitioning);
+        if running {
+            let pending = PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0;
+            if !pending || m.message == WM_TIMER {
+                if DwmFlush() < 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                m = zeroed();
+                m.hwnd = owner;
+                m.message = WM_TIMER;
+                m.wParam = 1;
+            } else if m.message == WM_QUIT {
+                break;
+            }
+        } else if GetMessageW(&mut m, null_mut(), 0, 0) <= 0 {
+            break;
+        }
+
         let h = m.hwnd;
         let msg = m.message;
         if test {
@@ -1537,7 +1549,23 @@ unsafe fn run() {
             if msg != WM_TIMER {
                 continue;
             }
+            if let Some((target, t)) = space_preview {
+                if GetAsyncKeyState(VK_SPACE as _) >= 0 && t.elapsed().as_millis() >= 80 {
+                    space_preview = None;
+                    space.suspend(owner);
+                    if let Some(c) = app
+                        .cards
+                        .iter_mut()
+                        .find(|c| c.h == target && c.closing.is_none())
+                    {
+                        if !native::preview(&c.path) {
+                            c.zoom = !c.zoom;
+                        }
+                    }
+                }
+            }
             if app.cards.is_empty() {
+                space.update(owner, null_mut());
                 click = None;
                 app.g.auto = false;
             }
@@ -1573,7 +1601,16 @@ unsafe fn run() {
                 app.refresh();
             }
             if !test && app.gestures(down.is_some() || click.is_some()) {
+                space.suspend(owner);
                 app.capture();
+            }
+            if !test {
+                let hover = if app.g.full || app.g.opts & GAME != 0 || down.is_some() {
+                    null_mut()
+                } else {
+                    app.g.hover
+                };
+                space.update(owner, hover);
             }
             app.tick();
             if let Some((h, _, t)) = down {
@@ -1601,7 +1638,11 @@ unsafe fn run() {
                 if !moved && app.expanded && t.elapsed().as_millis() >= 500 {
                     if let Some(c) = app.cards.iter_mut().find(|c| c.h == h && !c.pin) {
                         c.hold = None;
-                        c.zoom = true;
+                        space.suspend(owner);
+                        ReleaseCapture();
+                        down = None;
+                        c.zoom = !native::preview(&c.path);
+                        InvalidateRect(h, std::ptr::null(), 0);
                     }
                 }
             }
@@ -1621,26 +1662,49 @@ unsafe fn run() {
             }
             continue;
         }
-        if msg == WM_HOTKEY && app.g.opts & GAME == 0 {
+        if matches!(
+            msg,
+            WM_RBUTTONUP | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_HOTKEY
+        ) || msg == TRAY + 100
+        {
+            space.suspend(owner);
+        }
+        if msg == WM_HOTKEY && m.wParam == 2 {
+            let hovered = WindowFromPoint(cursor());
+            idx = app
+                .cards
+                .iter()
+                .position(|c| c.h == hovered && c.closing.is_none());
+            if idx.is_none() || app.g.opts & GAME != 0 {
+                continue;
+            }
+            if !app.expanded && !app.cards[idx.unwrap()].pin {
+                idx = app.cards.iter().position(|c| c.front).or(idx);
+            }
+            space_preview = Some((app.cards[idx.unwrap()].h, Instant::now()));
+            continue;
+        } else if msg == WM_HOTKEY && app.g.opts & GAME == 0 {
             action = 1
         } else if msg == TRAY + 100 {
             if m.lParam as u32 == WM_RBUTTONUP {
                 action = 1
             }
             if m.lParam as u32 == WM_LBUTTONUP {
-                let s = format!("选区截图    Ctrl + Shift + {}", key as char);
+                let s = format!("选区截图      Ctrl + Shift + {}", key as char);
                 action = menu(
                     owner,
                     &[
                         (1, &s),
                         (2, "更改截图快捷键"),
+                        (0, ""),
                         (3, "选择保存文件夹…"),
                         (4, "打开保存文件夹"),
                         (25, "打开待保存截图目录"),
+                        (0, ""),
                         (5, &option(app.g.opts, COPY, "自动拷贝")),
                         (16, &option(app.g.opts, HOVER, "悬停展开")),
                         (17, &option(app.g.opts, CTRL, "双击 Ctrl 截图")),
-                        (18, &option(app.g.opts, GAME, "游戏模式 · 暂停截图与悬浮窗")),
+                        (18, &option(app.g.opts, GAME, "游戏模式")),
                         (19, &option(app.g.opts, START, "登录时启动")),
                         (0, ""),
                         (
@@ -1660,7 +1724,7 @@ unsafe fn run() {
                             ),
                         ),
                         (8, "关闭全部并保存"),
-                        (9, &format!("恢复刚关闭的截图（{} 批）", app.closed.len())),
+                        (9, &format!("恢复关闭的截图（{} 批）", app.closed.len())),
                         (0, ""),
                         (10, "退出并保存"),
                     ],
@@ -1832,13 +1896,13 @@ unsafe fn run() {
                             (22, "识别文字并复制"),
                             (23, "与另一张对照"),
                             (20, "LocalSend 选择设备…"),
-                            (13, if c.zoom { "返回缩略图" } else { "预览" }),
+                            (13, "快速预览      空格"),
                             (14, if c.pin { "取消钉图" } else { "钉图" }),
                             (0, ""),
                             (11, "关闭并保存"),
                             (15, "移到回收站"),
                             (8, "关闭全部并保存"),
-                            (9, &format!("恢复刚关闭的截图（{} 批）", app.closed.len())),
+                            (9, &format!("恢复关闭的截图（{} 批）", app.closed.len())),
                         ],
                     )
                 }
@@ -2044,12 +2108,16 @@ unsafe fn run() {
             12 => app.cards[idx.unwrap()].f.copy(owner),
             13 => {
                 let c = &mut app.cards[idx.unwrap()];
-                c.zoom = !c.zoom;
+                space.suspend(owner);
+                if !native::preview(&c.path) {
+                    c.zoom = !c.zoom;
+                }
             }
             14 => app.toggle_pin(idx.unwrap()),
             _ => {}
         }
     }
+    space.update(owner, null_mut());
     Shell_NotifyIconW(NIM_DELETE, &tray);
     UnregisterHotKey(owner, 1);
     RemoveClipboardFormatListener(owner);
@@ -2064,10 +2132,10 @@ fn sample() -> Frame {
 }
 unsafe fn exercise_fold(a: &mut App) {
     use std::time::Duration;
-    for n in 0..6 {
+    for n in 0..12 {
         let mut f = sample();
         for pixel in f.data.as_chunks_mut::<4>().0 {
-            pixel[0] = n * 40;
+            pixel[0] = n * 20;
         }
         a.add(f, cursor());
     }
@@ -2102,6 +2170,29 @@ unsafe fn exercise_fold(a: &mut App) {
             if expand { visible } else { 3 }
         );
     }
+    let mut gaps = vec![];
+    for expand in [false, true] {
+        a.expanded = expand;
+        a.tick();
+        let mut last = Instant::now();
+        while a.cards.iter().any(|c| c.transitioning) {
+            DwmFlush();
+            a.tick();
+            let now = Instant::now();
+            gaps.push(now.duration_since(last).as_micros());
+            last = now;
+        }
+    }
+    assert!(IsWindowVisible(a.cards[0].h) != 0);
+    assert_eq!(a.cards[0].f.data[0], 220);
+    gaps.sort_unstable();
+    eprintln!(
+        "real fold intervals n={} median={}us p95={}us max={}us",
+        gaps.len(),
+        gaps[gaps.len() / 2],
+        gaps[gaps.len() * 95 / 100],
+        gaps.last().unwrap()
+    );
     timings.sort_unstable();
     eprintln!(
         "fold visible={visible} frames={} median={}us p95={}us max={}us",
@@ -2116,13 +2207,9 @@ unsafe fn exercise_fold(a: &mut App) {
     }
 }
 unsafe fn smoke(a: &mut App) {
-    unsafe extern "system" fn dismiss(h: HWND, _: u32, id: usize, _: u32) {
-        KillTimer(h, id);
-        EndMenu();
-    }
-    SetTimer(a.owner, 77, 150, Some(dismiss));
     assert_eq!(menu(a.owner, &[(1, "选区截图"), (0, ""), (2, "退出")]), 0);
-    let (crop, _) = select(true).unwrap();
+    assert!(select(true, true).is_none());
+    let (crop, _) = select(true, false).unwrap();
     assert_eq!((crop.w, crop.h), (100, 60));
     let check = a.root.join("crop-check.png");
     crop.save(&check).unwrap();
@@ -2190,7 +2277,7 @@ unsafe fn smoke(a: &mut App) {
     let mut lower: RECT = zeroed();
     GetWindowRect(newest, &mut lower);
     GetWindowRect(a.cards[1].h, &mut upper);
-    assert!(upper.bottom <= lower.top + 2 * PAD || upper.right <= lower.left + 2 * PAD);
+    assert!(lower.bottom <= upper.top + 2 * PAD || lower.right <= upper.left + 2 * PAD);
     a.expanded = false;
     a.tick();
     a.tick_at(Instant::now() + std::time::Duration::from_millis(400));
@@ -2299,6 +2386,12 @@ unsafe fn smoke(a: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overflow_keeps_newest_end() {
+        let sizes = [(220, 124, 36, 46); 10];
+        assert_eq!(visible_start(&sizes, 600, 400), 6);
+        assert_eq!(visible_start(&sizes, 1600, 900), 0);
+    }
     #[test]
     fn stack_keeps_orientation_in_every_corner() {
         for dpi in [1., 1.25, 1.5, 2.] {

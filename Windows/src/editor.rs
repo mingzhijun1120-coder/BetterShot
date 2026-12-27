@@ -11,6 +11,7 @@ enum Shape {
     Mask(RECT),
     Line(POINT, POINT, bool),
     Pen(Vec<POINT>),
+    Erase(Vec<POINT>),
     Block(RECT),
     Text(i32, i32, String),
     Box(RECT),
@@ -26,7 +27,7 @@ impl Shape {
                 (a.x - b.x).abs() + 10,
                 (a.y - b.y).abs() + 10,
             ),
-            Self::Pen(v) => {
+            Self::Pen(v) | Self::Erase(v) => {
                 let mut r = rect(v[0].x - 5, v[0].y - 5, 10, 10);
                 for p in v {
                     r.left = r.left.min(p.x - 5);
@@ -50,7 +51,7 @@ impl Shape {
                 b.x += dx;
                 b.y += dy;
             }
-            Self::Pen(v) => {
+            Self::Pen(v) | Self::Erase(v) => {
                 for p in v {
                     p.x += dx;
                     p.y += dy;
@@ -91,11 +92,6 @@ fn mosaic(f: &mut Frame, r: RECT) {
 }
 unsafe fn render(base: &Frame, layers: &[Layer]) -> Frame {
     let mut f = base.clone();
-    for l in layers {
-        if let Shape::Block(r) = &l.shape {
-            mosaic(&mut f, *r)
-        }
-    }
     let dc = CreateCompatibleDC(null_mut());
     let mut ptr = null_mut();
     let bmp = CreateDIBSection(dc, &f.info(), DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
@@ -155,6 +151,39 @@ unsafe fn render(base: &Frame, layers: &[Layer]) -> Frame {
                     }
                 }
             }
+            Shape::Block(r) => {
+                GdiFlush();
+                std::ptr::copy_nonoverlapping(ptr.cast(), f.data.as_mut_ptr(), f.data.len());
+                mosaic(&mut f, *r);
+                std::ptr::copy_nonoverlapping(f.data.as_ptr(), ptr.cast(), f.data.len());
+            }
+            Shape::Erase(v) => {
+                GdiFlush();
+                let radius = l.width * 3;
+                for (i, to) in v.iter().enumerate() {
+                    let from = &v[i.saturating_sub(1)];
+                    let dx = to.x - from.x;
+                    let dy = to.y - from.y;
+                    let steps = (dx.abs().max(dy.abs()) / (radius / 2)).max(1);
+                    for s in 0..=steps {
+                        let cx = from.x + dx * s / steps;
+                        let cy = from.y + dy * s / steps;
+                        for y in (cy - radius).max(0)..(cy + radius + 1).min(f.h) {
+                            let half = ((radius * radius - (y - cy).pow(2)) as f32).sqrt() as i32;
+                            let x = (cx - half).clamp(0, f.w);
+                            let n = (cx + half + 1).min(f.w) - x;
+                            if n > 0 {
+                                let off = ((y * f.w + x) * 4) as usize;
+                                std::ptr::copy_nonoverlapping(
+                                    base.data.as_ptr().add(off),
+                                    ptr.cast::<u8>().add(off),
+                                    n as usize * 4,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             Shape::Mask(r) => fill(dc, *r, 0x151515),
             Shape::Box(r) => {
                 let mut b = *r;
@@ -163,7 +192,6 @@ unsafe fn render(base: &Frame, layers: &[Layer]) -> Frame {
                     InflateRect(&mut b, -1, -1);
                 }
             }
-            _ => {}
         }
         SelectObject(dc, prev_pen);
         DeleteObject(pen);
@@ -201,23 +229,6 @@ unsafe fn read_edit(edit: HWND, layers: &mut [Layer], active: &mut Option<usize>
         ShowWindow(edit, SW_HIDE);
     }
 }
-const TOOLS: [(usize, &str); 15] = [
-    (0, "矩形"),
-    (7, "椭圆"),
-    (8, "直线"),
-    (9, "箭头"),
-    (10, "画笔"),
-    (2, "文字"),
-    (1, "马赛克"),
-    (11, "遮盖"),
-    (3, "移动"),
-    (12, "橡皮"),
-    (13, "颜色"),
-    (14, "粗细"),
-    (4, "撤销"),
-    (6, "取消"),
-    (5, "完成"),
-];
 pub unsafe fn open(base: &Frame, test: bool, initial: &[Layer]) -> Option<(Frame, Vec<Layer>)> {
     let a = area(cursor());
     let win = window(0);
@@ -234,33 +245,30 @@ pub unsafe fn open(base: &Frame, test: bool, initial: &[Layer]) -> Option<(Frame
     let px = |v: i32| (v as f32 * dpi).round() as i32;
     let maxw = ((a.right - a.left) as f32 * 0.78) as i32;
     let maxh = ((a.bottom - a.top) as f32 * 0.78) as i32;
-    let w = (base.w + px(32)).max(px(840)).min(maxw);
-    let cols = if w < px(750) { 8 } else { 15 };
-    let row = px(46);
-    let bar = if cols == 8 { 2 * row } else { row };
-    let slot = (w - px(16)) / cols;
-    let button = |i: i32| {
-        rect(
-            px(8) + i % cols * slot,
-            px(7) + i / cols * row,
-            slot - px(2),
-            px(32),
-        )
-    };
-    let h = (base.h + bar + px(32)).max(px(268) + bar).min(maxh);
+    let w = base.w.max(px(788).min(maxw)).min(maxw);
+    let tools = toolbar::Bar::new(w, dpi);
+    let bar = tools.height;
+    let h = (base.h + bar).max(bar + px(100)).min(maxh);
+    let style = WS_CAPTION | WS_SYSMENU | WS_POPUP;
+    SetWindowLongW(win, GWL_STYLE, style as i32);
+    SetWindowTextW(win, w!("BetterShot · 标注"));
+    let mut outer = rect(0, 0, w, h);
+    AdjustWindowRectExForDpi(
+        &mut outer,
+        style,
+        0,
+        GetWindowLongW(win, GWL_EXSTYLE) as u32,
+        GetDpiForWindow(win),
+    );
+    let (ow, oh) = (outer.right - outer.left, outer.bottom - outer.top);
     SetWindowPos(
         win,
         HWND_TOPMOST,
-        (a.left + a.right - w) / 2,
-        (a.top + a.bottom - h) / 2,
-        w,
-        h,
-        SWP_SHOWWINDOW,
-    );
-    SetWindowRgn(
-        win,
-        CreateRoundRectRgn(0, 0, w + 1, h + 1, px(22), px(22)),
-        1,
+        (a.left + a.right - ow) / 2,
+        (a.top + a.bottom - oh) / 2,
+        ow,
+        oh,
+        SWP_SHOWWINDOW | SWP_FRAMECHANGED,
     );
     let ui = CreateFontW(
         -px(14),
@@ -297,13 +305,15 @@ pub unsafe fn open(base: &Frame, test: bool, initial: &[Layer]) -> Option<(Frame
     SendMessageW(edit, WM_SETFONT, ui as usize, 1);
     let mut layers = initial.to_vec();
     let mut history = vec![];
+    let mut redo = vec![];
+    let mut hover = -1;
     let mut mode = 0;
     let mut width = 4;
     let mut color = 0x3030ed;
     let mut active = None;
     let mut start: Option<(POINT, Option<Layer>)> = None;
     let mut m: MSG = zeroed();
-    let viewport = fit(base, rect(12, bar + 12, w - 24, h - bar - 24));
+    let viewport = fit(base, rect(0, bar, w, h - bar));
     let mut preview = render(base, &layers);
     let mut dirty = true;
     if test {
@@ -319,7 +329,7 @@ pub unsafe fn open(base: &Frame, test: bool, initial: &[Layer]) -> Option<(Frame
             0,
             (((viewport.top + 70) << 16) | (viewport.left + 100)) as isize,
         );
-        let b = button(14);
+        let b = tools.buttons.last().unwrap().1;
         PostMessageW(
             win,
             WM_LBUTTONDOWN,
@@ -334,39 +344,18 @@ pub unsafe fn open(base: &Frame, test: bool, initial: &[Layer]) -> Option<(Frame
             let bmp = CreateCompatibleBitmap(dc, w, h);
             let old = SelectObject(back, bmp);
             let old_ui = SelectObject(back, ui);
-            fill(back, rect(0, 0, w, h), 0xf4f3f2);
-            fill(back, rect(0, 0, w, bar), 0xfdfdfd);
+            fill(back, rect(0, 0, w, h), 0xe9e9e9);
+            fill(back, rect(0, 0, w, bar), 0xf8f8f8);
+            fill(back, rect(0, bar - 1, w, 1), 0xdadada);
             preview.draw(back, viewport);
-            {
-                for (i, &(tool, caption)) in TOOLS.iter().enumerate() {
-                    let r = button(i as i32);
-                    if tool == 13 || tool == 14 {
-                        let cx = (r.left + r.right) / 2;
-                        let cy = (r.top + r.bottom) / 2;
-                        let radius = if tool == 13 { px(9) } else { px(width + 1) };
-                        pill(
-                            back,
-                            rect(cx - radius, cy - radius, 2 * radius, 2 * radius),
-                            if tool == 13 { color } else { 0x383330 },
-                        );
-                        continue;
-                    }
-                    let active = mode == tool;
-                    if active || tool == 5 {
-                        pill(back, r, if active { 0xff7a00 } else { 0xe66b09 });
-                    }
-                    label(
-                        back,
-                        r,
-                        caption,
-                        if active || tool == 5 {
-                            0xffffff
-                        } else {
-                            0x383330
-                        },
-                    );
-                }
-            }
+            tools.draw(
+                back,
+                mode,
+                width,
+                color,
+                [!history.is_empty(), !redo.is_empty()],
+                hover,
+            );
             SelectObject(back, old_ui);
             BitBlt(dc, 0, 0, w, h, back, 0, 0, SRCCOPY);
             SelectObject(back, old);
@@ -408,52 +397,66 @@ pub unsafe fn open(base: &Frame, test: bool, initial: &[Layer]) -> Option<(Frame
                 / (viewport.bottom - viewport.top) as i64)
                 .clamp(0, base.h as i64) as i32,
         };
-        let undo =
-            m.message == WM_KEYDOWN && m.wParam == 90 && GetAsyncKeyState(VK_CONTROL as _) < 0;
-        if undo || m.message == WM_LBUTTONDOWN {
+        if m.message == WM_MOUSEMOVE && start.is_none() {
+            let next = tools.hit(pt);
+            if next != hover {
+                hover = next;
+                let hint = match hover {
+                    0 => "矩形",
+                    7 => "椭圆",
+                    8 => "直线",
+                    9 => "箭头",
+                    10 => "画笔",
+                    2 => "文字",
+                    1 => "马赛克",
+                    12 => "笔画橡皮",
+                    16 => "局部橡皮",
+                    11 => "纯色遮挡",
+                    3 => "移动标注",
+                    20 => "线宽 2 px",
+                    21 => "线宽 4 px",
+                    22 => "线宽 8 px",
+                    30..=37 => "颜色",
+                    4 => "撤销  Ctrl + Z",
+                    15 => "重做  Ctrl + Shift + Z",
+                    5 => "完成",
+                    6 => "取消",
+                    _ => "标注",
+                };
+                SetWindowTextW(win, wide(&format!("BetterShot · {hint}")).as_ptr());
+                dirty = true;
+            }
+        }
+        let key = m.message == WM_KEYDOWN
+            && GetAsyncKeyState(VK_CONTROL as _) < 0
+            && matches!(m.wParam, 89 | 90);
+        if key || m.message == WM_LBUTTONDOWN {
             read_edit(edit, &mut layers, &mut active);
             SetFocus(win);
-            let button = if undo {
-                4
+            let button = if key {
+                if m.wParam == 89 || GetAsyncKeyState(VK_SHIFT as _) < 0 {
+                    15
+                } else {
+                    4
+                }
             } else {
-                TOOLS
-                    .iter()
-                    .enumerate()
-                    .find(|(i, _)| PtInRect(&button(*i as i32), pt) != 0)
-                    .map(|(_, v)| v.0 as i32)
-                    .unwrap_or(-1)
+                tools.hit(pt)
             };
             match button {
-                0..=3 | 7..=12 => mode = button as usize,
-                13 => {
-                    let choice = menu(
-                        win,
-                        &[
-                            (1, "红色"),
-                            (2, "橙色"),
-                            (3, "黄色"),
-                            (4, "绿色"),
-                            (5, "蓝色"),
-                            (6, "紫色"),
-                            (7, "黑色"),
-                            (8, "白色"),
-                        ],
-                    );
-                    if choice > 0 {
-                        color = [
-                            0x3030ed, 0x008aff, 0x00dfff, 0x42b32c, 0xff7500, 0xe34693, 0x151515,
-                            0xffffff,
-                        ][choice as usize - 1];
+                0..=3 | 7..=12 | 16 => mode = button as usize,
+                20..=22 => width = toolbar::WIDTHS[(button - 20) as usize],
+                30..=37 => color = toolbar::COLORS[(button - 30) as usize],
+                15 => {
+                    if let Some(next) = redo.pop() {
+                        history.push(layers);
+                        layers = next;
                     }
-                }
-                14 => {
-                    let choice = menu(win, &[(2, "细   2 px"), (4, "中   4 px"), (8, "粗   8 px")]);
-                    if choice > 0 {
-                        width = choice;
-                    }
+                    start = None;
+                    ReleaseCapture();
                 }
                 4 => {
                     if let Some(old) = history.pop() {
+                        redo.push(layers);
                         layers = old;
                     }
                     start = None;
@@ -468,6 +471,7 @@ pub unsafe fn open(base: &Frame, test: bool, initial: &[Layer]) -> Option<(Frame
                     if (mode == 3 || mode == 12) && hit.is_none() {
                         continue;
                     }
+                    redo.clear();
                     history.push(layers.clone());
                     if mode == 12 {
                         if let Some(i) = hit {
@@ -515,6 +519,7 @@ pub unsafe fn open(base: &Frame, test: bool, initial: &[Layer]) -> Option<(Frame
                                 7 => Shape::Oval(r),
                                 8 | 9 => Shape::Line(p, p, mode == 9),
                                 10 => Shape::Pen(vec![p]),
+                                16 => Shape::Erase(vec![p]),
                                 11 => Shape::Mask(r),
                                 _ => Shape::Block(r),
                             },
@@ -543,7 +548,7 @@ pub unsafe fn open(base: &Frame, test: bool, initial: &[Layer]) -> Option<(Frame
                 match &mut current.shape {
                     Shape::Box(b) | Shape::Block(b) | Shape::Mask(b) | Shape::Oval(b) => *b = r,
                     Shape::Line(_, end, _) => *end = p,
-                    Shape::Pen(v) => v.push(p),
+                    Shape::Pen(v) | Shape::Erase(v) => v.push(p),
                     _ => {}
                 }
             }
@@ -633,4 +638,34 @@ fn blur() {
     mosaic(&mut f, rect(0, 0, 2, 2));
     assert_eq!(f.data[0], 60);
     assert_eq!(f.data[8], 80);
+}
+
+#[test]
+fn eraser_restores_only_covered_pixels() {
+    let frame = sample();
+    let output = unsafe {
+        render(
+            &frame,
+            &[
+                Layer {
+                    shape: Shape::Mask(rect(12, 12, 80, 80)),
+                    width: 4,
+                    color: 0,
+                },
+                Layer {
+                    shape: Shape::Erase(vec![POINT { x: 20, y: 45 }, POINT { x: 80, y: 45 }]),
+                    width: 4,
+                    color: 0,
+                },
+            ],
+        )
+    };
+    for x in 20..80 {
+        let i = (45 * 320 + x) * 4;
+        assert_eq!(&frame.data[i..i + 3], &output.data[i..i + 3]);
+    }
+    assert_ne!(
+        output.data[(20 * 320 + 48) * 4],
+        frame.data[(20 * 320 + 48) * 4]
+    );
 }
