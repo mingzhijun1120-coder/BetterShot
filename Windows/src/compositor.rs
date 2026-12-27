@@ -82,6 +82,15 @@ pub struct Motion {
     pub lift: f32,
 }
 impl Motion {
+    pub fn stack(&mut self, angle: f32, now: Instant) -> bool {
+        let changed = self.angle != angle || self.lift != 0.;
+        *self = Self::default();
+        self.angle = angle;
+        // Seed the exit transition when opening the stack.
+        self.left = Some(now);
+        self.tail = (angle, 0.);
+        changed
+    }
     pub fn advance(&mut self, hover: bool, now: Instant) -> bool {
         let old = (self.angle, self.lift);
         if hover {
@@ -213,6 +222,7 @@ fn raster(src: &[u32], out: &mut [u32], w: i32, h: i32, m: &Motion, scale: f32, 
 pub struct Decor {
     pub compact: bool,
     pub close: bool,
+    pub layers: i32,
     pub badge: Option<String>,
 }
 
@@ -229,8 +239,8 @@ unsafe fn decorate(out: &mut [u32], stride: i32, w: i32, scale: f32, d: &Decor) 
         (
             text.as_str(),
             0x007aff,
-            PAD + w + px(12.),
-            PAD - px(16.),
+            PAD + w + px(17. - 5. * d.layers as f32),
+            PAD - px(21. - 5. * d.layers as f32),
             px(22.),
             px(12.),
         )

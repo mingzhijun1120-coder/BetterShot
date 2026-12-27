@@ -76,6 +76,9 @@ pub struct Gestures {
     pub full: bool,
     pub transit: Option<Instant>,
     pub moving: bool,
+    pub stack_clock: timing::StackClock,
+    buttons: bool,
+    inside: bool,
     pub hover: HWND,
     since: Instant,
     ctrl: bool,
@@ -89,6 +92,29 @@ impl Gestures {
         self.wait_exit = collapsing;
         self.since = Instant::now();
         self.blocked_until = Some(self.since + std::time::Duration::from_millis(320));
+    }
+    fn pointer(
+        &mut self,
+        expanded: bool,
+        inside: bool,
+        pressed: bool,
+        buttons: bool,
+        now: Instant,
+    ) -> Option<bool> {
+        let clicked = buttons && !self.buttons;
+        if self.buttons && !buttons {
+            self.since = now;
+        }
+        self.buttons = buttons;
+        if self.inside != inside {
+            self.inside = inside;
+            self.since = now;
+        }
+        if clicked && !inside && self.auto && expanded && !pressed {
+            self.manual(true);
+            return Some(false);
+        }
+        self.hover_action(expanded, inside, pressed || buttons, now)
     }
     fn hover_action(
         &mut self,
@@ -130,6 +156,9 @@ impl Gestures {
             full: false,
             transit: None,
             moving: false,
+            stack_clock: Default::default(),
+            buttons: false,
+            inside: false,
             hover: null_mut(),
             since: Instant::now(),
             ctrl: false,
@@ -158,7 +187,6 @@ impl App {
                 InvalidateRect(hover, std::ptr::null(), 0);
             }
             g.hover = hover;
-            g.since = now;
         }
         let alt = GetAsyncKeyState(VK_MENU as _) < 0;
         for c in &mut self.cards {
@@ -174,12 +202,25 @@ impl App {
         g.alt = alt;
         if !self.hidden && !g.full && g.opts & (HOVER | GAME) == HOVER {
             let inside = !hover.is_null() && self.cards.iter().any(|c| c.h == hover && !c.pin);
-            if let Some(show) = g.hover_action(self.expanded, inside, pressed, now) {
+            let buttons = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+                .iter()
+                .any(|&key| GetAsyncKeyState(key as _) < 0);
+            let busy = pressed
+                || g.transit.is_some()
+                || self
+                    .cards
+                    .iter()
+                    .any(|c| !c.pin && (c.arrival.is_some() || c.closing.is_some()));
+            if let Some(show) = g.pointer(self.expanded, inside, busy, buttons, now) {
                 self.expanded = show;
                 self.offset = 0;
                 self.page = 0;
                 self.refresh();
             }
+        } else {
+            g.since = now;
+            g.buttons = false;
+            g.inside = false;
         }
         let g = &mut self.g;
         let ctrl = GetAsyncKeyState(VK_CONTROL as _) < 0;
@@ -225,6 +266,37 @@ impl App {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn outside_press_only_collapses_automatic_expansion() {
+        let mut g = Gestures::new(HOVER);
+        let start = g.since;
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(g.pointer(false, true, false, true, at(0)), None);
+        assert_eq!(g.pointer(false, true, false, true, at(500)), None);
+        assert_eq!(g.pointer(false, true, false, false, at(510)), None);
+        assert_eq!(g.pointer(false, true, false, false, at(960)), Some(true));
+        assert_eq!(g.pointer(true, true, true, true, at(990)), None);
+        assert_eq!(g.pointer(true, false, true, true, at(1000)), None);
+        assert_eq!(g.pointer(true, false, false, false, at(1010)), None);
+        assert_eq!(g.pointer(true, false, false, true, at(1020)), Some(false));
+        g.manual(false);
+        assert_eq!(g.pointer(true, false, false, false, at(2010)), None);
+        assert_eq!(g.pointer(true, false, false, true, at(2020)), None);
+    }
+    #[test]
+    fn repeated_motion_does_not_restart_hover_or_count_time_away_during_drag() {
+        let mut g = Gestures::new(HOVER);
+        let start = g.since;
+        let at = |ms| start + Duration::from_millis(ms);
+        for t in [0, 120, 220, 440] {
+            assert_eq!(g.pointer(false, true, false, false, at(t)), None);
+        }
+        assert_eq!(g.pointer(false, true, false, false, at(450)), Some(true));
+        assert_eq!(g.pointer(true, false, true, true, at(500)), None);
+        assert_eq!(g.pointer(true, false, false, false, at(2100)), None);
+        assert_eq!(g.pointer(true, false, false, false, at(3299)), None);
+        assert_eq!(g.pointer(true, false, false, false, at(3300)), Some(false));
+    }
     #[test]
     fn hover_and_latch() {
         let mut g = Gestures::new(HOVER);

@@ -413,6 +413,7 @@ struct Card {
     compact: bool,
     front: bool,
     shift: (i32, i32),
+    thumbnail: Option<(i32, i32, u32, Vec<u32>)>,
     surface: Option<compositor::Surface>,
 }
 impl Card {
@@ -443,6 +444,7 @@ impl Card {
             compact: false,
             front: false,
             shift: (0, 0),
+            thumbnail: None,
             surface: None,
         }
     }
@@ -467,6 +469,38 @@ impl Card {
         let (w, h) = (r.right, r.bottom);
         if w < 1 || h < 1 {
             return;
+        }
+        let decor = compositor::Decor {
+            compact: self.compact,
+            layers: badge.min(3) as i32,
+            close: !self.compact
+                && self.closing.is_none()
+                && self.arrival.is_none()
+                && WindowFromPoint(cursor()) == self.h,
+            badge: (self.compact && badge > 0 && self.closing.is_none() && self.arrival.is_none())
+                .then(|| {
+                    if page == 0 {
+                        badge.to_string()
+                    } else {
+                        format!("{}/{}", page + 1, badge)
+                    }
+                }),
+        };
+        let dpi = GetDpiForWindow(self.h).max(96);
+        let cacheable = self.compact
+            && self.hold.is_none()
+            && !self.share
+            && self.arrival.is_none()
+            && self.closing.is_none()
+            && w == (86. * dpi as f32 / 96.).round() as i32
+            && h == (66. * dpi as f32 / 96.).round() as i32;
+        if cacheable {
+            if let Some((cw, ch, cdpi, pixels)) = &self.thumbnail {
+                if (*cw, *ch, *cdpi) == (w, h, dpi) {
+                    compositor::present(self.h, pixels, w, h, &self.motion, self.opacity, decor);
+                    return;
+                }
+            }
         }
         let mem = CreateCompatibleDC(null_mut());
         let (bmp, bits) = compositor::dib(mem, w, h);
@@ -498,21 +532,6 @@ impl Card {
             self.surface = None;
             self.f.draw(mem, dst);
         }
-        let decor = compositor::Decor {
-            compact: self.compact,
-            close: !self.compact
-                && self.closing.is_none()
-                && self.arrival.is_none()
-                && WindowFromPoint(cursor()) == self.h,
-            badge: (self.compact && badge > 0 && self.closing.is_none() && self.arrival.is_none())
-                .then(|| {
-                    if page == 0 {
-                        badge.to_string()
-                    } else {
-                        format!("{}/{}", page + 1, badge)
-                    }
-                }),
-        };
         if let Some((p, t)) = self.hold.filter(|_| w >= 20 && h >= 20) {
             let duration = t.elapsed().as_secs_f32() / 0.5;
             let pen = CreatePen(PS_SOLID, 3, 0xff7a00);
@@ -530,6 +549,9 @@ impl Card {
         }
         GdiFlush();
         let pixels = std::slice::from_raw_parts(bits, (w * h) as usize);
+        if cacheable {
+            self.thumbnail = Some((w, h, dpi, pixels.to_vec()));
+        }
         let ok = compositor::present(self.h, pixels, w, h, &self.motion, self.opacity, decor);
         debug_assert!(ok);
         SelectObject(mem, old);
@@ -716,13 +738,33 @@ struct App {
     offset: usize,
     page: usize,
 }
+fn stage_capture(f: &Frame, root: &Path, dest: &Path, first: u128) -> std::io::Result<PathBuf> {
+    for id in first..first.saturating_add(1024) {
+        let name = format!("BetterShot-{id}.png");
+        if dest.join(&name).is_file() {
+            continue;
+        }
+        let path = root.join(name);
+        match f.save(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "无法分配新的截图文件名",
+    ))
+}
 impl App {
     unsafe fn add(&mut self, f: Frame, p: POINT) {
-        let path = self.root.join(format!("BetterShot-{}.png", millis()));
-        if let Err(e) = f.save(&path) {
-            warn(&e.to_string());
-            return;
-        }
+        let path = match stage_capture(&f, &self.root, &self.dest, millis()) {
+            Ok(path) => path,
+            Err(e) => {
+                warn(&e.to_string());
+                return;
+            }
+        };
         if self.g.opts & COPY != 0 {
             f.copy(self.owner)
         }
@@ -899,10 +941,11 @@ impl App {
         let (mut col, mut used, mut widest) = (0, 0, 0);
         let mut done = vec![];
         let mut top: HWND = null_mut();
-        let stack_hover = if self.cards.iter().any(|c| c.h == self.g.hover && !c.pin) {
-            self.g.hover
+        let stack_angle = if !self.expanded && animate && count > 0 {
+            self.g.stack_clock.sample(now, self.g.moving)
         } else {
-            null_mut()
+            self.g.stack_clock = Default::default();
+            0.
         };
         for (i, c) in self.cards.iter_mut().enumerate() {
             let mut bounds: RECT = zeroed();
@@ -943,8 +986,7 @@ impl App {
             if compact {
                 w = (86. * scale).round() as i32;
                 h = (66. * scale).round() as i32;
-                dx = (5. * scale * j.min(2) as f32).round() as i32;
-                dy = dx;
+                (dx, dy) = stack_insets(self.corner, count, j, scale);
             } else if visible && !c.pin && !c.zoom {
                 if used > 0 && used + h > r.bottom - r.top - 2 * margin {
                     col += widest + gap;
@@ -1061,25 +1103,26 @@ impl App {
                     alpha = (alpha as f32 * (1. - u)) as u8;
                 }
             }
-            let hover = (c.h == self.g.hover
-                || compact && self.g.hover == stack_hover && !stack_hover.is_null())
+            let hover = c.h == self.g.hover
+                && !compact
                 && !self.g.moving
                 && c.hold.is_none()
                 && !c.zoom
                 && !c.pin
                 && c.closing.is_none()
                 && c.arrival.is_none();
-            let redraw = if animate {
-                c.motion.advance(hover, now)
-            } else {
-                let changed = c.motion.lift != 0. || c.motion.angle != 0.;
-                c.motion = Default::default();
-                changed
-            } || c.opacity != alpha;
+            let redraw =
+                if compact && animate && visible && c.closing.is_none() && c.arrival.is_none() {
+                    c.motion.stack(stack_angle, now)
+                } else if animate {
+                    c.motion.advance(hover, now)
+                } else {
+                    let changed = c.motion.lift != 0. || c.motion.angle != 0.;
+                    c.motion = Default::default();
+                    changed
+                } || c.opacity != alpha;
             c.opacity = alpha;
-            if redraw {
-                InvalidateRect(c.h, std::ptr::null(), 0);
-            }
+
             if self.g.full
                 || self.g.opts & GAME != 0
                 || (self.hidden && transit.is_none() && !c.pin)
@@ -1089,6 +1132,9 @@ impl App {
                     ShowWindow(c.h, SW_HIDE);
                 }
                 continue;
+            }
+            if redraw {
+                InvalidateRect(c.h, std::ptr::null(), 0);
             }
             if bounds.left != x
                 || bounds.top != y
@@ -1168,6 +1214,24 @@ fn pin_size(f: &Frame, r: RECT) -> (i32, i32) {
         ((f.w as f32 * k).round() as i32 + 8).max(64),
         ((f.h as f32 * k).round() as i32 + 8).max(40),
     )
+}
+// The macOS 106 x 90 stack is anchored as a unit. Coordinates here are
+// distances to the active work-area edges, excluding the 18pt screen margin.
+fn stack_insets(corner: usize, count: usize, depth: usize, scale: f32) -> (i32, i32) {
+    let layers = count.clamp(1, 3);
+    let px = |n: usize| (n as f32 * scale).round() as i32;
+    let offset = px(5 * layers) - px(5 * depth.min(layers - 1));
+    let x = if corner & 1 != 0 {
+        offset
+    } else {
+        px(106) - px(86) - offset
+    };
+    let y = if corner & 2 != 0 {
+        px(90) - px(66) - offset
+    } else {
+        offset
+    };
+    (x, y)
 }
 fn outward(along: i32, across: i32, ms: u128, scale: f32) -> bool {
     ms < 350 && along as f32 >= 45. * scale && along as f32 > across.abs() as f32 * 1.3
@@ -1342,7 +1406,14 @@ unsafe fn run() {
         } else {
             cursor()
         };
-        let idx = app.cards.iter().position(|c| c.h == h);
+        let mut idx = app.cards.iter().position(|c| c.h == h);
+        // Exposed corners of the stack belong to the front image too.
+        if !app.expanded
+            && matches!(msg, WM_RBUTTONUP | WM_LBUTTONDBLCLK)
+            && idx.is_some_and(|i| !app.cards[i].pin)
+        {
+            idx = app.cards.iter().position(|c| c.front).or(idx);
+        }
         let mut action = 0;
         if msg == WM_CLIPBOARDUPDATE + 100 {
             let next = GetClipboardSequenceNumber();
@@ -1387,7 +1458,7 @@ unsafe fn run() {
             if let Some((target, _, _)) = down {
                 if GetCapture() != target
                     || GetAsyncKeyState(VK_ESCAPE as _) < 0
-                    || GetAsyncKeyState(VK_LBUTTON as _) >= 0
+                    || GetKeyState(VK_LBUTTON as _) >= 0
                 {
                     if GetCapture() == target {
                         ReleaseCapture();
@@ -1539,7 +1610,7 @@ unsafe fn run() {
                         }
                         let (dx, dy) = (p.x - a.x, p.y - a.y);
                         let scale = GetDpiForWindow(h).max(96) as f32 / 96.;
-                        if !moved && dx.abs().max(dy.abs()) < (4. * scale) as i32 {
+                        if !moved && (dx as f32).hypot(dy as f32) < 4. * scale {
                             continue;
                         }
                         c.hold = None;
@@ -1595,12 +1666,15 @@ unsafe fn run() {
                             c.y = (c.y as i32).clamp(r.top, (r.bottom - h).max(r.top)) as f32;
                         } else if app.g.moving {
                             app.g.moving = false;
+                            app.g.manual(true);
                             let r = area(p);
+                            let same = MonitorFromPoint(a, MONITOR_DEFAULTTONEAREST)
+                                == MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
                             app.corner = snap(
                                 app.corner,
                                 dx,
                                 dy,
-                                t.elapsed().as_millis(),
+                                if same { t.elapsed().as_millis() } else { 700 },
                                 scale,
                                 usize::from(p.x < (r.left + r.right) / 2)
                                     + 2 * usize::from(p.y < (r.top + r.bottom) / 2),
@@ -1609,8 +1683,14 @@ unsafe fn run() {
                             let _ = fs::write(app.root.join("corner"), [app.corner as u8]);
                             for card in &mut app.cards {
                                 if !card.pin {
-                                    card.x += card.shift.0 as f32;
-                                    card.y += card.shift.1 as f32;
+                                    let mut bounds = zeroed();
+                                    GetClientRect(card.h, &mut bounds);
+                                    card.placement.release([
+                                        card.x as i32 + dx,
+                                        card.y as i32 + dy,
+                                        bounds.right - 2 * PAD,
+                                        bounds.bottom - 2 * PAD,
+                                    ]);
                                     card.shift = (0, 0);
                                 }
                             }
@@ -1834,8 +1914,7 @@ unsafe fn run() {
                 }
                 let base = card.original.as_ref().unwrap_or(&card.f);
                 if let Some((f, layers)) = editor::open(base, false, &card.layers) {
-                    let path = app.root.join(format!("BetterShot-{}.png", millis()));
-                    if f.save(&path).is_ok() {
+                    if let Ok(path) = stage_capture(&f, &app.root, &app.dest, millis()) {
                         let c = &mut app.cards[i];
                         if !c.saved {
                             let _ = fs::remove_file(&c.path);
@@ -1844,6 +1923,7 @@ unsafe fn run() {
                         c.backing = None;
                         c.path = path;
                         c.surface = None;
+                        c.thumbnail = None;
                         let old = std::mem::replace(&mut c.f, f);
                         c.original.get_or_insert(old);
                         c.layers = layers;
@@ -1904,11 +1984,21 @@ unsafe fn smoke(a: &mut App) {
     drop(crop);
     editor::check();
     a.dest = a.root.join("saved");
+    fs::create_dir_all(&a.dest).unwrap();
+    let reserved = a.dest.join("BetterShot-1.png");
+    fs::write(&reserved, b"reserved").unwrap();
+    let f = sample();
+    let first = stage_capture(&f, &a.root, &a.dest, 1).unwrap();
+    let second = stage_capture(&f, &a.root, &a.dest, 1).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(fs::read(&reserved).unwrap(), b"reserved");
+    for path in [first, second, reserved] {
+        fs::remove_file(path).unwrap();
+    }
     let fg = GetForegroundWindow();
     let mut portrait = sample();
     std::mem::swap(&mut portrait.w, &mut portrait.h);
     a.add(portrait, cursor());
-    std::thread::sleep(std::time::Duration::from_millis(10));
     a.add(sample(), cursor());
     a.tick();
     assert_eq!(a.cards.len(), 2);
@@ -2054,6 +2144,37 @@ unsafe fn smoke(a: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stack_keeps_orientation_in_every_corner() {
+        for dpi in [1., 1.25, 1.5, 2.] {
+            for corner in 0..4 {
+                for count in 1..=5 {
+                    let position = |depth| {
+                        let (x, y) = stack_insets(corner, count, depth, dpi);
+                        let px = |n: f32| (n * dpi).round() as i32;
+                        (
+                            if corner & 1 != 0 {
+                                x
+                            } else {
+                                px(106.) - px(86.) - x
+                            },
+                            if corner & 2 != 0 {
+                                y
+                            } else {
+                                px(90.) - px(66.) - y
+                            },
+                        )
+                    };
+                    let (x, y) = position(0);
+                    assert_eq!(x, (count.min(3) as f32 * 5. * dpi).round() as i32);
+                    if count > 1 {
+                        let gap = (5. * dpi).round() as i32;
+                        assert_eq!(position(1), (x - gap, y + gap));
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn directions() {
         assert!(!outward(24, 0, 55, 1.));
