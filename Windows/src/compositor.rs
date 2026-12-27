@@ -71,7 +71,8 @@ impl Surface {
 }
 
 // A transparent gutter lets the entire card rotate without clipping its corners.
-pub const PAD: i32 = 16;
+// Physical guard band for controls and rotated corners through 200% DPI.
+pub const PAD: i32 = 40;
 #[derive(Default)]
 pub struct Motion {
     entered: Option<Instant>,
@@ -84,11 +85,15 @@ impl Motion {
     pub fn advance(&mut self, hover: bool, now: Instant) -> bool {
         let old = (self.angle, self.lift);
         if hover {
+            if self.entered.is_none() {
+                self.tail = old;
+            }
             let start = *self.entered.get_or_insert(now);
             self.left = None;
             let t = now.duration_since(start).as_secs_f32();
-            self.lift = 1. - (1. - (t / 0.2).min(1.)).powi(3);
-            self.angle = -0.025 * (t * std::f32::consts::TAU / 0.8).sin();
+            self.lift = self.tail.1 + (1. - self.tail.1) * timing::lift(t / 0.2);
+            self.angle = -0.025 * (t * std::f32::consts::TAU / 0.8).sin()
+                + self.tail.0 * (1. - timing::ease_out(t / 0.2));
         } else {
             if self.entered.take().is_some() {
                 self.left = Some(now);
@@ -96,8 +101,8 @@ impl Motion {
             }
             if let Some(start) = self.left {
                 let t = now.duration_since(start).as_secs_f32();
-                self.angle = self.tail.0 * (1. - (t / 0.22).min(1.)).powi(2);
-                self.lift = self.tail.1 * (1. - (t / 0.16).min(1.)).powi(2);
+                self.angle = self.tail.0 * (1. - timing::ease_out(t / 0.22));
+                self.lift = self.tail.1 * (1. - timing::lift(t / 0.16));
                 if t >= 0.22 {
                     self.left = None;
                 }
@@ -133,12 +138,12 @@ fn blend(a: u32, b: u32, t: u32) -> u32 {
     let mix = |a: u32, b: u32| (((a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t) >> 8) & 0xff00ff;
     mix(a, b) | (mix(a >> 8, b >> 8) << 8)
 }
-fn raster(src: &[u32], out: &mut [u32], w: i32, h: i32, m: &Motion, radius: f32) {
+fn raster(src: &[u32], out: &mut [u32], w: i32, h: i32, m: &Motion, scale: f32, compact: bool) {
     let stride = (w + 2 * PAD) as usize;
     let (s, c) = m.angle.sin_cos();
     let k = 1. / (1. + 0.025 * m.lift);
     let (cx, cy) = (w as f32 / 2., h as f32 / 2.);
-    let radius = radius.min(cx).min(cy);
+    let radius = ((if compact { 9. } else { 8. }) * scale).min(cx).min(cy);
     let still = m.lift == 0. && m.angle == 0.;
     for (y, row) in out.chunks_exact_mut(stride).enumerate() {
         let dy = y as f32 + 0.5 - PAD as f32 - cy;
@@ -154,7 +159,19 @@ fn raster(src: &[u32], out: &mut [u32], w: i32, h: i32, m: &Motion, radius: f32)
                 qx.max(qy)
             } - radius;
             let coverage = (0.5 - dist).clamp(0., 1.);
-            let shadow = 0.16 * (1. - ((dist + 1.) / 12.).clamp(0., 1.)).powi(2);
+            // Approximate a 6pt blur with a smooth falloff, offset down by 2pt.
+            let shadow = if coverage == 1. {
+                0.
+            } else {
+                let sy = (v - 2. * scale).abs() - cy + radius;
+                let d = if qx > 0. && sy > 0. {
+                    (qx * qx + sy * sy).sqrt()
+                } else {
+                    qx.max(sy)
+                } - radius;
+                let u = (0.5 - d / (24. * scale)).clamp(0., 1.);
+                0.18 * u * u * (3. - 2. * u)
+            };
             if coverage == 0. {
                 *p = ((255. * shadow) as u32) << 24;
                 continue;
@@ -175,6 +192,15 @@ fn raster(src: &[u32], out: &mut [u32], w: i32, h: i32, m: &Motion, radius: f32)
                     ty,
                 )
             };
+            let col = if !compact && dist > -scale - 0.5 {
+                blend(
+                    col,
+                    0xffffff,
+                    (141. * (scale + dist + 0.5).clamp(0., 1.)) as u32,
+                )
+            } else {
+                col
+            };
             *p = if coverage == 1. {
                 col | 0xff000000
             } else {
@@ -184,7 +210,104 @@ fn raster(src: &[u32], out: &mut [u32], w: i32, h: i32, m: &Motion, radius: f32)
         }
     }
 }
-pub unsafe fn present(hwnd: HWND, src: &[u32], w: i32, h: i32, m: &Motion, alpha: u8) -> bool {
+pub struct Decor {
+    pub compact: bool,
+    pub close: bool,
+    pub badge: Option<String>,
+}
+
+pub fn close_hit(x: i32, y: i32, scale: f32) -> bool {
+    let axis = |p: i32| (-18. * scale..8. * scale).contains(&(p as f32));
+    axis(x) && axis(y)
+}
+
+// Paint controls after clipping so they extend into the transparent gutter.
+unsafe fn decorate(out: &mut [u32], stride: i32, w: i32, scale: f32, d: &Decor) {
+    let scale = scale.min(PAD as f32 / 16.);
+    let px = |n: f32| (n * scale).round() as i32;
+    let (caption, color, right, top, height, font_size) = if let Some(text) = &d.badge {
+        (
+            text.as_str(),
+            0x007aff,
+            PAD + w + px(12.),
+            PAD - px(16.),
+            px(22.),
+            px(12.),
+        )
+    } else if d.close {
+        ("×", 0xff3b30, PAD + px(4.), PAD - px(14.), px(18.), px(16.))
+    } else {
+        return;
+    };
+    let dc = CreateCompatibleDC(null_mut());
+    let font = CreateFontW(
+        -font_size,
+        0,
+        0,
+        0,
+        700,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        4,
+        0,
+        w!("Segoe UI"),
+    );
+    let prev = SelectObject(dc, font);
+    let mut text: SIZE = zeroed();
+    GetTextExtentPoint32W(dc, wide(caption).as_ptr(), caption.len() as i32, &mut text);
+    let width = if d.close {
+        height
+    } else {
+        height.max(text.cx + px(8.)).min(right)
+    };
+    let (bitmap, bits) = dib(dc, width, height);
+    if !bitmap.is_null() {
+        let old = SelectObject(dc, bitmap);
+        let r = rect(0, 0, width, height);
+        fill(dc, r, 0);
+        label(dc, r, caption, 0xffffff);
+        GdiFlush();
+        let mask = std::slice::from_raw_parts(bits, (width * height) as usize);
+        let radius = height as f32 / 2.;
+        for y in 0..height {
+            let dy = y as f32 + 0.5 - radius;
+            for x in 0..width {
+                let dx = ((x as f32 + 0.5 - width as f32 / 2.).abs()
+                    - (width - height) as f32 / 2.)
+                    .max(0.);
+                let coverage = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0., 1.);
+                if coverage == 0. {
+                    continue;
+                }
+                let color = blend(color, 0xffffff, mask[(y * width + x) as usize] & 255);
+                let i = ((top + y) * stride + right - width + x) as usize;
+                let prev = out[i];
+                let a = coverage * 255. + (1. - coverage) * (prev >> 24) as f32;
+                out[i] =
+                    ((a as u32) << 24) | (blend(prev, color, (coverage * 256.) as u32) & 0xffffff);
+            }
+        }
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+    }
+    SelectObject(dc, prev);
+    DeleteObject(font);
+    DeleteDC(dc);
+}
+
+pub unsafe fn present(
+    hwnd: HWND,
+    src: &[u32],
+    w: i32,
+    h: i32,
+    m: &Motion,
+    alpha: u8,
+    decor: Decor,
+) -> bool {
     let size = SIZE {
         cx: w + 2 * PAD,
         cy: h + 2 * PAD,
@@ -197,13 +320,19 @@ pub unsafe fn present(hwnd: HWND, src: &[u32], w: i32, h: i32, m: &Motion, alpha
     }
     let old = SelectObject(dc, bmp);
     let out = std::slice::from_raw_parts_mut(bits, (size.cx * size.cy) as usize);
-    raster(
-        src,
-        out,
-        w,
-        h,
-        m,
-        9. * GetDpiForWindow(hwnd).max(96) as f32 / 96.,
+    let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
+    raster(src, out, w, h, m, scale, decor.compact);
+    decorate(out, size.cx, w, scale, &decor);
+    SetWindowLongPtrW(
+        hwnd,
+        GWLP_USERDATA,
+        if decor.close {
+            1
+        } else if decor.badge.is_some() {
+            2
+        } else {
+            0
+        },
     );
     let op = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as _,
@@ -232,6 +361,46 @@ pub unsafe fn present(hwnd: HWND, src: &[u32], w: i32, h: i32, m: &Motion, alpha
 mod tests {
     use super::*;
     #[test]
+    fn hover_reentry_is_continuous() {
+        let start = Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut m = Motion::default();
+        m.advance(true, start);
+        m.advance(true, at(200));
+        m.advance(false, at(200));
+        m.advance(false, at(240));
+        let partial = (m.angle, m.lift);
+        assert!(m.lift > 0. && m.lift < 1.);
+        m.advance(true, at(240));
+        assert_eq!(partial, (m.angle, m.lift));
+        m.advance(true, at(440));
+        assert_eq!(m.lift, 1.);
+    }
+    #[test]
+    fn close_target_and_directional_shadow() {
+        for scale in [1., 1.5, 2.] {
+            assert!(close_hit((-5. * scale) as i32, (-5. * scale) as i32, scale));
+            assert!(!close_hit((10. * scale) as i32, 0, scale));
+            let (w, h) = (160, 100);
+            let stride = w + 2 * PAD;
+            let mut out = vec![0; (stride * (h + 2 * PAD)) as usize];
+            raster(
+                &vec![0x101010; (w * h) as usize],
+                &mut out,
+                w,
+                h,
+                &Motion::default(),
+                scale,
+                false,
+            );
+            let pixel = |x, y| out[((y + PAD) * stride + x + PAD) as usize];
+            assert!(pixel(80, h + 4) >> 24 > pixel(80, -5) >> 24);
+            assert!(pixel(0, 0) >> 24 < 64);
+            assert_eq!(pixel(80, 12), 0xff101010);
+            assert!(pixel(80, 0) & 255 > 16);
+        }
+    }
+    #[test]
     fn border_and_content_sway_together_and_settle() {
         let t = Instant::now();
         let at = |ms| t + std::time::Duration::from_millis(ms);
@@ -246,7 +415,7 @@ mod tests {
         let mut dst = vec![0; pitch * (h + 2 * PAD as usize)];
         for (ms, sign) in [(200, 1), (600, -1), (1000, 1)] {
             m.advance(true, at(ms));
-            raster(&src, &mut dst, w as _, h as _, &m, 9.);
+            raster(&src, &mut dst, w as _, h as _, &m, 1., false);
             let edge = |x: usize, inside: bool| {
                 (0..h)
                     .find(|y| {

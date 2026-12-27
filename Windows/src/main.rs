@@ -19,6 +19,7 @@ mod interaction;
 use interaction::*;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU};
 mod compositor;
+mod timing;
 use compositor::PAD;
 mod compare;
 mod editor;
@@ -115,10 +116,27 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
             DeleteObject(font);
             1
         }
+        WM_SETTINGCHANGE => {
+            PostMessageW(h, WM_APP + 12, 0, 0);
+            0
+        }
         WM_NCHITTEST if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_LAYERED != 0 => {
             let mut edges = zeroed();
             GetWindowRect(h, &mut edges);
-            InflateRect(&mut edges, -PAD + 2, -PAD + 2);
+            let scale = GetDpiForWindow(h).max(96) as f32 / 96.;
+            let dx = b as i16 as i32 - edges.left - PAD;
+            let dy = (b >> 16) as i16 as i32 - edges.top - PAD;
+            let control = GetWindowLongPtrW(h, GWLP_USERDATA);
+            if control == 1 && compositor::close_hit(dx, dy, scale) {
+                return HTCLIENT as _;
+            }
+            let inset = PAD
+                - if control == 2 {
+                    (16. * scale).round() as i32
+                } else {
+                    (3. * scale).round() as i32
+                };
+            InflateRect(&mut edges, -inset, -inset);
             if PtInRect(
                 &edges,
                 POINT {
@@ -384,10 +402,12 @@ struct Card {
     x: f32,
     y: f32,
     closing: Option<(Instant, bool)>,
+    departure_size: (i32, i32),
     alpha: u8,
     pin: bool,
     zoom: bool,
     share: bool,
+    placement: timing::Placement,
     motion: compositor::Motion,
     opacity: u8,
     compact: bool,
@@ -412,10 +432,12 @@ impl Card {
             x: p.x as _,
             y: p.y as _,
             closing: None,
+            departure_size: (0, 0),
             alpha: 255,
             pin: false,
             zoom: false,
             share: false,
+            placement: Default::default(),
             motion: Default::default(),
             opacity: 255,
             compact: false,
@@ -454,9 +476,16 @@ impl Card {
         }
         let old = SelectObject(mem, bmp);
         fill(mem, r, 0xfdfdfd);
-        let k = ((w - 6) as f32 / self.f.w as f32).min((h - 6) as f32 / self.f.h as f32);
-        let a = (self.f.w as f32 * k) as i32;
-        let b = (self.f.h as f32 * k) as i32;
+        let scale = GetDpiForWindow(self.h).max(96) as f32 / 96.;
+        let inset = if self.compact {
+            (1.2 * scale).round() as i32
+        } else {
+            0
+        };
+        let k = ((w - 2 * inset).max(1) as f32 / self.f.w as f32)
+            .min((h - 2 * inset).max(1) as f32 / self.f.h as f32);
+        let a = (self.f.w as f32 * k).round().max(1.) as i32;
+        let b = (self.f.h as f32 * k).round().max(1.) as i32;
         let dst = rect((w - a) / 2, (h - b) / 2, a, b);
         if self.surface.is_none() {
             self.surface = compositor::Surface::new(&self.f).ok();
@@ -469,21 +498,21 @@ impl Card {
             self.surface = None;
             self.f.draw(mem, dst);
         }
-        if self.compact && badge > 0 {
-            let d = (22 * GetDpiForWindow(self.h).max(96) / 96) as i32;
-            let caption = if page == 0 {
-                badge.to_string()
-            } else {
-                format!("{}/{}", page + 1, badge)
-            };
-            let width = d.max((caption.len() as i32 + 1) * d / 3).min(w - 2);
-            let b = rect(w - width - 1, 1, width, d);
-            pill(mem, b, 0xff7a00);
-            label(mem, b, &caption, 0xffffff);
-        } else if !self.compact && WindowFromPoint(cursor()) == self.h {
-            pill(mem, rect(4, 4, 24, 24), 0xffffff);
-            label(mem, rect(4, 4, 24, 24), "×", 0x333333);
-        }
+        let decor = compositor::Decor {
+            compact: self.compact,
+            close: !self.compact
+                && self.closing.is_none()
+                && self.arrival.is_none()
+                && WindowFromPoint(cursor()) == self.h,
+            badge: (self.compact && badge > 0 && self.closing.is_none() && self.arrival.is_none())
+                .then(|| {
+                    if page == 0 {
+                        badge.to_string()
+                    } else {
+                        format!("{}/{}", page + 1, badge)
+                    }
+                }),
+        };
         if let Some((p, t)) = self.hold.filter(|_| w >= 20 && h >= 20) {
             let duration = t.elapsed().as_secs_f32() / 0.5;
             let pen = CreatePen(PS_SOLID, 3, 0xff7a00);
@@ -501,7 +530,7 @@ impl Card {
         }
         GdiFlush();
         let pixels = std::slice::from_raw_parts(bits, (w * h) as usize);
-        let ok = compositor::present(self.h, pixels, w, h, &self.motion, self.opacity);
+        let ok = compositor::present(self.h, pixels, w, h, &self.motion, self.opacity, decor);
         debug_assert!(ok);
         SelectObject(mem, old);
         DeleteObject(bmp);
@@ -552,6 +581,9 @@ impl Card {
             warn(&format!("保存失败，已保留卡片。{e}"));
             return;
         }
+        let mut r = zeroed();
+        GetClientRect(self.h, &mut r);
+        self.departure_size = (r.right - 2 * PAD, r.bottom - 2 * PAD);
         self.closing = Some((Instant::now(), delete));
     }
 }
@@ -659,7 +691,18 @@ unsafe fn pick() -> Option<PathBuf> {
     CoTaskMemFree(Some(s.0.cast()));
     p.map(PathBuf::from)
 }
+unsafe fn animations_enabled() -> bool {
+    let mut enabled = 1i32;
+    SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        (&mut enabled as *mut i32).cast(),
+        0,
+    );
+    enabled != 0
+}
 struct App {
+    animate: bool,
     owner: HWND,
     root: PathBuf,
     dest: PathBuf,
@@ -832,8 +875,15 @@ impl App {
         }
     }
     unsafe fn tick(&mut self) {
+        self.tick_at(Instant::now());
+    }
+    unsafe fn tick_at(&mut self, now: Instant) {
         let r = area(self.anchor);
         let count = self.cards.iter().filter(|c| !c.pin).count();
+        let animate = self.animate;
+        if !animate {
+            self.g.transit = None;
+        }
         let transit = self.g.transit.and_then(|t| {
             let u = t.elapsed().as_secs_f32() / if self.hidden { 1.7 } else { 0.46 };
             if u >= 1. {
@@ -847,7 +897,6 @@ impl App {
 
         let mut n = 0;
         let (mut col, mut used, mut widest) = (0, 0, 0);
-        let now = Instant::now();
         let mut done = vec![];
         let mut top: HWND = null_mut();
         let stack_hover = if self.cards.iter().any(|c| c.h == self.g.hover && !c.pin) {
@@ -869,6 +918,7 @@ impl App {
                 n += 1;
             }
             let compact = !self.expanded && !c.pin;
+            let folding = c.compact != compact;
             c.compact = compact;
             let front = compact && j == 0;
             if front && !c.front {
@@ -884,12 +934,11 @@ impl App {
                 k = ((r.right - r.left) as f32 * 0.65 / c.f.w as f32)
                     .min((r.bottom - r.top) as f32 * 0.7 / c.f.h as f32);
             }
-            let mut w = (c.f.w as f32 * k) as i32 + 8;
-            let mut h = (c.f.h as f32 * k) as i32 + 8;
-            w = w.max(64);
-            h = h.max(40);
-            let margin = (18. * scale).round() as i32;
-            let gap = (10. * scale).round() as i32;
+            let mut w = (c.f.w as f32 * k).max(60. * scale).round() as i32;
+            let mut h = (c.f.h as f32 * k).max(48. * scale).round() as i32;
+            // Mac layout includes two 18pt transparent margins around a card.
+            let margin = (if compact { 18. } else { 36. } * scale).round() as i32;
+            let gap = (46. * scale).round() as i32;
             let (mut dx, mut dy) = (0, 0);
             if compact {
                 w = (86. * scale).round() as i32;
@@ -933,47 +982,60 @@ impl App {
                 x = c.x as _;
                 y = c.y as _;
             }
-            // Interpolate frame size along with position when folding or opening.
-            if c.closing.is_none()
+            let current = [
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+            ];
+            if !animate {
+                c.arrival = None;
+            }
+            if animate
+                && c.closing.is_none()
                 && c.arrival.is_none()
                 && transit.is_none()
                 && IsWindowVisible(c.h) != 0
                 && !c.zoom
                 && !c.pin
                 && c.shift == (0, 0)
+                && current[2] > 4
+                && current[3] > 4
             {
-                let bw = bounds.right - bounds.left;
-                let bh = bounds.bottom - bounds.top;
-                if bw > 4 && bh > 4 {
-                    w = ease_dimension(bw, w);
-                    h = ease_dimension(bh, h);
-                }
+                [x, y, w, h] = c.placement.frame(now, current, [x, y, w, h], folding);
+            } else {
+                c.placement = Default::default();
             }
             let mut alpha = c.alpha;
             if let Some((t, _)) = c.closing {
                 let u = now.duration_since(t).as_secs_f32() / if c.slide { 0.22 } else { 0.45 };
-                if u >= 1. {
+                if c.departure_size.0 > 0 && c.departure_size.1 > 0 {
+                    (w, h) = c.departure_size;
+                }
+                if !animate || u >= 1. {
                     done.push(i);
                     continue;
                 }
                 if c.slide {
+                    let u = timing::ease_out(u);
                     let dir = if self.corner & 1 == 0 { 1. } else { -1. };
-                    x = (c.x + dir * w as f32 * 0.75 * (1. - (1. - u).powi(3))) as i32;
+                    x = (c.x + dir * (w as f32 + 36. * scale) * 0.75 * u) as i32;
                     y = c.y as i32;
                     alpha = (alpha as f32 * (1. - u)) as u8;
                 } else {
-                    let s = 1. - 0.96 * u * u;
+                    let (s, fade) = timing::shrink(u);
                     let (a, b) = ((w as f32 * s) as i32, (h as f32 * s) as i32);
                     x = c.x as i32 + (w - a) / 2;
                     y = c.y as i32 + (h - b) / 2;
                     w = a;
                     h = b;
-                    alpha = (alpha as f32 * ((1. - u) / 0.38).min(1.)) as _;
+                    alpha = (alpha as f32 * fade) as _;
                 }
             } else if let Some((start, from)) = c.arrival {
                 let u = (now.duration_since(start).as_secs_f32() / 0.30).min(1.);
+                let progress = timing::lift(u);
                 let mix = |src: i32, dst: i32| {
-                    (dst as f32 + (src - dst) as f32 * (1. - u).powi(4)).round() as i32
+                    (dst as f32 + (src - dst) as f32 * (1. - progress)).round() as i32
                 };
                 x = mix(from.left, x);
                 y = mix(from.top, y);
@@ -985,10 +1047,8 @@ impl App {
                     c.arrival = None;
                 }
             } else {
-                c.x = approach(c.x, x as f32);
-                c.y = approach(c.y, y as f32);
-                x = c.x as _;
-                y = c.y as _;
+                c.x = x as f32;
+                c.y = y as f32;
             }
             x += c.shift.0;
             y += c.shift.1;
@@ -1009,7 +1069,13 @@ impl App {
                 && !c.pin
                 && c.closing.is_none()
                 && c.arrival.is_none();
-            let redraw = c.motion.advance(hover, now) || c.opacity != alpha;
+            let redraw = if animate {
+                c.motion.advance(hover, now)
+            } else {
+                let changed = c.motion.lift != 0. || c.motion.angle != 0.;
+                c.motion = Default::default();
+                changed
+            } || c.opacity != alpha;
             c.opacity = alpha;
             if redraw {
                 InvalidateRect(c.h, std::ptr::null(), 0);
@@ -1123,20 +1189,6 @@ fn snap(old: usize, dx: i32, dy: i32, ms: u128, scale: f32, nearest: usize) -> u
     };
     x | y
 }
-fn ease_dimension(a: i32, b: i32) -> i32 {
-    if (a - b).abs() <= 3 {
-        b
-    } else {
-        approach(a as f32, b as f32).round() as i32
-    }
-}
-fn approach(a: f32, b: f32) -> f32 {
-    if (a - b).abs() < 1. {
-        b
-    } else {
-        a + (b - a) * 0.28
-    }
-}
 unsafe fn hot(h: HWND, key: u8) -> bool {
     RegisterHotKey(h, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, key as _) != 0
 }
@@ -1189,6 +1241,7 @@ unsafe fn run() {
         .unwrap_or_default() as usize
         & 3;
     let mut app = App {
+        animate: test || animations_enabled(),
         owner,
         dest: folder(&root),
         root,
@@ -1274,6 +1327,10 @@ unsafe fn run() {
                 fs::remove_dir_all(&app.root).unwrap();
                 break;
             }
+        }
+        if msg == WM_APP + 12 && h == owner {
+            app.animate = animations_enabled();
+            continue;
         }
         if msg == WM_APP + 3 && h == owner {
             Shell_NotifyIconW(NIM_ADD, &tray);
@@ -1577,11 +1634,13 @@ unsafe fn run() {
                             c.zoom = false
                         } else if !moved && t.elapsed().as_millis() < 300 {
                             let mut pt = p;
-                            c.local(&mut pt);
+                            ScreenToClient(h, &mut pt);
                             if c.share {
                                 action = 20;
                                 c.share = false;
-                            } else if !stacked && (0..28).contains(&pt.x) && (0..28).contains(&pt.y)
+                            } else if !stacked
+                                && GetWindowLongPtrW(h, GWLP_USERDATA) == 1
+                                && compositor::close_hit(pt.x - PAD, pt.y - PAD, scale)
                             {
                                 action = 11
                             } else if stacked {
@@ -1862,15 +1921,13 @@ unsafe fn smoke(a: &mut App) {
     assert!(IsWindowVisible(a.cards[0].h) != 0);
     assert_eq!(fg, GetForegroundWindow());
     a.expanded = true;
-    for _ in 0..32 {
-        a.tick();
-    }
+    a.tick();
+    a.tick_at(Instant::now() + std::time::Duration::from_millis(400));
     assert_ne!(a.cards[0].y, a.cards[1].y);
     let newest = a.cards[0].h;
     a.toggle_pin(0);
-    for _ in 0..32 {
-        a.tick();
-    }
+    a.tick();
+    a.tick_at(Instant::now() + std::time::Duration::from_millis(400));
     let mut pin: RECT = zeroed();
     let mut ordinary: RECT = zeroed();
     GetWindowRect(newest, &mut pin);
@@ -1882,18 +1939,16 @@ unsafe fn smoke(a: &mut App) {
             || pin.top >= ordinary.bottom
     );
     a.toggle_pin(0);
-    for _ in 0..32 {
-        a.tick();
-    }
+    a.tick();
+    a.tick_at(Instant::now() + std::time::Duration::from_millis(400));
     let mut upper: RECT = zeroed();
     let mut lower: RECT = zeroed();
     GetWindowRect(newest, &mut lower);
     GetWindowRect(a.cards[1].h, &mut upper);
     assert!(upper.bottom <= lower.top + 2 * PAD || upper.right <= lower.left + 2 * PAD);
     a.expanded = false;
-    for _ in 0..32 {
-        a.tick();
-    }
+    a.tick();
+    a.tick_at(Instant::now() + std::time::Duration::from_millis(400));
     GetWindowRect(newest, &mut lower);
     GetWindowRect(a.cards[1].h, &mut upper);
     let dpi = GetDpiForWindow(newest).max(96) as f32 / 96.;
@@ -1907,9 +1962,8 @@ unsafe fn smoke(a: &mut App) {
     );
     assert_eq!(lower.left - upper.left, (5. * dpi).round() as i32);
     a.flip(false);
-    for _ in 0..30 {
-        a.tick();
-    }
+    a.tick();
+    a.tick_at(Instant::now() + std::time::Duration::from_millis(400));
     assert_eq!(a.page, 1);
     GetWindowRect(a.cards[1].h, &mut upper);
     assert_eq!(upper.left, lower.left);
@@ -1920,9 +1974,24 @@ unsafe fn smoke(a: &mut App) {
     assert_eq!(a.page, 0);
     assert_eq!(a.cards[0].h, newest);
     a.expanded = true;
-    for _ in 0..32 {
-        a.tick();
-    }
+    a.tick();
+    a.tick_at(Instant::now() + std::time::Duration::from_millis(400));
+    a.animate = false;
+    a.expanded = false;
+    a.tick();
+    GetWindowRect(newest, &mut lower);
+    assert_eq!(
+        lower.right - lower.left - 2 * PAD,
+        (86. * dpi).round() as i32
+    );
+    a.expanded = true;
+    a.tick();
+    GetWindowRect(newest, &mut lower);
+    assert_eq!(
+        lower.right - lower.left - 2 * PAD,
+        (220. * dpi).min(320.).round() as i32
+    );
+    a.animate = true;
     a.batch(None, false);
     for _ in 0..35 {
         a.tick();
