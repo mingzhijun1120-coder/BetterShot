@@ -58,6 +58,9 @@ pub type Bounds = [i32; 4];
 #[derive(Default)]
 pub struct Placement(Option<(Instant, Bounds, Bounds, f32)>, Option<Bounds>);
 impl Placement {
+    pub fn active(&self) -> bool {
+        self.0.is_some()
+    }
     pub fn release(&mut self, from: Bounds) {
         self.0 = None;
         self.1 = Some(from);

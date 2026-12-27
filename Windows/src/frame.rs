@@ -245,9 +245,61 @@ pub unsafe fn data_object(
         SHCreateItemFromParsingName(&windows::core::HSTRING::from(p.as_os_str()), None)?;
     item.BindToHandler(None, &BHID_DataObject)
 }
-pub unsafe fn drag(h: HWND, p: &Path) -> windows::core::Result<()> {
+fn drag_size(f: &Frame, dpi: u32) -> (i32, i32) {
+    let k = (180. * dpi.max(96) as f32 / 96. / f.w.max(f.h) as f32).min(1.);
+    (
+        (f.w as f32 * k).round().max(1.) as i32,
+        (f.h as f32 * k).round().max(1.) as i32,
+    )
+}
+pub unsafe fn drag_image(
+    h: HWND,
+    f: &Frame,
+    obj: &windows::Win32::System::Com::IDataObject,
+) -> windows::core::Result<()> {
+    use windows::Win32::{
+        Foundation as wf,
+        Graphics::Gdi as wg,
+        System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
+        UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE},
+    };
+    let helper: IDragSourceHelper =
+        CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)?;
+    let (w, height) = drag_size(f, GetDpiForWindow(h));
+    let dc = CreateCompatibleDC(null_mut());
+    let (bmp, bits) = compositor::dib(dc, w, height);
+    if bmp.is_null() {
+        DeleteDC(dc);
+        return Err(windows::core::Error::from_win32());
+    }
+    let old = SelectObject(dc, bmp);
+    f.draw(dc, rect(0, 0, w, height));
+    GdiFlush();
+    for pixel in std::slice::from_raw_parts_mut(bits, (w * height) as usize) {
+        *pixel |= 0xff000000;
+    }
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    let image = SHDRAGIMAGE {
+        sizeDragImage: wf::SIZE { cx: w, cy: height },
+        ptOffset: wf::POINT {
+            x: w / 2,
+            y: height / 2,
+        },
+        hbmpDragImage: wg::HBITMAP(bmp),
+        crColorKey: wf::COLORREF(0xffffffff),
+    };
+    // The helper owns the bitmap on success.
+    let result = helper.InitializeFromBitmap(&image, obj);
+    if result.is_err() {
+        DeleteObject(bmp);
+    }
+    result
+}
+pub unsafe fn drag(h: HWND, p: &Path, f: &Frame) -> windows::core::Result<()> {
     use windows::Win32::{System::Ole::DROPEFFECT_COPY, UI::Shell::SHDoDragDrop};
     let obj = data_object(p)?;
+    let _ = drag_image(h, f, &obj);
     SHDoDragDrop(
         windows::Win32::Foundation::HWND(h),
         &obj,
@@ -260,6 +312,13 @@ pub unsafe fn drag(h: HWND, p: &Path) -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drag_preview_keeps_aspect_ratio() {
+        let mut f = sample();
+        assert_eq!(drag_size(&f, 96), (180, 101));
+        std::mem::swap(&mut f.w, &mut f.h);
+        assert_eq!(drag_size(&f, 144), (152, 270));
+    }
     #[test]
     fn clipboard_retries_are_scoped() {
         let t = Instant::now();
@@ -305,6 +364,7 @@ mod tests {
             sample().save(&file).unwrap();
             {
                 let obj = data_object(&file).unwrap();
+                drag_image(null_mut(), &sample(), &obj).unwrap();
                 let item: IShellItem = SHCreateItemFromParsingName(
                     &windows::core::HSTRING::from(dest.as_os_str()),
                     None,

@@ -156,7 +156,22 @@ fn raster(src: &[u32], out: &mut [u32], w: i32, h: i32, m: &Motion, scale: f32, 
     let still = m.lift == 0. && m.angle == 0.;
     for (y, row) in out.chunks_exact_mut(stride).enumerate() {
         let dy = y as f32 + 0.5 - PAD as f32 - cy;
-        for (x, p) in row.iter_mut().enumerate() {
+        let inset = radius.ceil() as usize;
+        let start = PAD as usize + inset;
+        let end = stride - start;
+        let flat = still && start < end && y >= start && y < h as usize + PAD as usize - inset;
+        if flat {
+            let offset = (y - PAD as usize) * w as usize + inset;
+            for (p, col) in row[start..end]
+                .iter_mut()
+                .zip(&src[offset..offset + end - start])
+            {
+                *p = *col | 0xff000000;
+            }
+        }
+        let (left, rest) = row.split_at_mut(if flat { start } else { stride });
+        let right = if flat { &mut rest[end - start..] } else { rest };
+        for (x, p) in left.iter_mut().enumerate().chain((end..).zip(right)) {
             let dx = x as f32 + 0.5 - PAD as f32 - cx;
             let u = (c * dx + s * dy) * k;
             let v = (-s * dx + c * dy) * k;
@@ -220,6 +235,7 @@ fn raster(src: &[u32], out: &mut [u32], w: i32, h: i32, m: &Motion, scale: f32, 
     }
 }
 pub struct Decor {
+    pub origin: Option<POINT>,
     pub compact: bool,
     pub close: bool,
     pub layers: i32,
@@ -231,9 +247,38 @@ pub fn close_hit(x: i32, y: i32, scale: f32) -> bool {
     axis(x) && axis(y)
 }
 
+// Use the same geometric centre for the disc and both round-capped strokes.
+// Font baselines and side bearings vary across DPI and fallback fonts.
+fn close_button(out: &mut [u32], stride: i32, scale: f32) {
+    let size = (18. * scale).round() as i32;
+    let left = PAD - (14. * scale).round() as i32;
+    let radius = size as f32 * 0.5;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x as f32 + 0.5 - radius).abs();
+            let dy = (y as f32 + 0.5 - radius).abs();
+            let edge = (radius + 0.5 - dx.hypot(dy)).clamp(0., 1.);
+            if edge == 0. {
+                continue;
+            }
+            let t = ((dx + dy) * 0.5).min(3.25 * scale);
+            let ink = (0.5 + 0.9 * scale - (dx - t).hypot(dy - t)).clamp(0., 1.);
+            let col = blend(0xff3b30, 0xffffff, (256. * ink) as u32);
+            let i = ((left + y) * stride + left + x) as usize;
+            let old = out[i];
+            let alpha = edge * 255. + (1. - edge) * (old >> 24) as f32;
+            out[i] = ((alpha as u32) << 24) | (blend(old, col, (edge * 256.) as u32) & 0xffffff);
+        }
+    }
+}
+
 // Paint controls after clipping so they extend into the transparent gutter.
 unsafe fn decorate(out: &mut [u32], stride: i32, w: i32, scale: f32, d: &Decor) {
     let scale = scale.min(PAD as f32 / 16.);
+    if d.close {
+        close_button(out, stride, scale);
+        return;
+    }
     let px = |n: f32| (n * scale).round() as i32;
     let (caption, color, right, top, height, font_size) = if let Some(text) = &d.badge {
         (
@@ -244,8 +289,6 @@ unsafe fn decorate(out: &mut [u32], stride: i32, w: i32, scale: f32, d: &Decor) 
             px(22.),
             px(12.),
         )
-    } else if d.close {
-        ("×", 0xff3b30, PAD + px(4.), PAD - px(14.), px(18.), px(16.))
     } else {
         return;
     };
@@ -269,11 +312,7 @@ unsafe fn decorate(out: &mut [u32], stride: i32, w: i32, scale: f32, d: &Decor) 
     let prev = SelectObject(dc, font);
     let mut text: SIZE = zeroed();
     GetTextExtentPoint32W(dc, wide(caption).as_ptr(), caption.len() as i32, &mut text);
-    let width = if d.close {
-        height
-    } else {
-        height.max(text.cx + px(8.)).min(right)
-    };
+    let width = height.max(text.cx + px(8.)).min(right);
     let (bitmap, bits) = dib(dc, width, height);
     if !bitmap.is_null() {
         let old = SelectObject(dc, bitmap);
@@ -307,6 +346,94 @@ unsafe fn decorate(out: &mut [u32], stride: i32, w: i32, scale: f32, d: &Decor) 
     SelectObject(dc, prev);
     DeleteObject(font);
     DeleteDC(dc);
+}
+
+// Intermediate frames use one top-down surface and a single atomic move/resize.
+// Avoid binding a D2D render target and reading it back for each card on each tick.
+pub unsafe fn transition(hwnd: HWND, f: &Frame, b: timing::Bounds, alpha: u8, scale: f32) -> bool {
+    let [x, y, w, h] = b;
+    let size = SIZE {
+        cx: w + 2 * PAD,
+        cy: h + 2 * PAD,
+    };
+    let dc = CreateCompatibleDC(null_mut());
+    let (bmp, bits) = dib(dc, size.cx, size.cy);
+    if bmp.is_null() {
+        DeleteDC(dc);
+        return false;
+    }
+    let old = SelectObject(dc, bmp);
+    let out = std::slice::from_raw_parts_mut(bits, (size.cx * size.cy) as usize);
+    out.fill(0);
+    let k = (w as f32 / f.w as f32).min(h as f32 / f.h as f32);
+    let iw = (f.w as f32 * k).round().clamp(1., w as f32) as usize;
+    let ih = (f.h as f32 * k).round().clamp(1., h as f32) as usize;
+    let x0 = (w as usize - iw) / 2;
+    let y0 = (h as usize - ih) / 2;
+    let sample = |i: usize, n: usize, len: i32| {
+        let v = ((i as f32 + 0.5) * len as f32 / n as f32 - 0.5).clamp(0., (len - 1) as f32);
+        (
+            v as usize,
+            (v as usize + 1).min(len as usize - 1),
+            (v.fract() * 256.) as u32,
+        )
+    };
+    let xs: Vec<_> = (0..iw).map(|i| sample(i, iw, f.w)).collect();
+    let radius = (8. * scale).min(w.min(h) as f32 * 0.5);
+    for j in 0..h as usize {
+        let offset = (j + PAD as usize) * size.cx as usize + PAD as usize;
+        let row = &mut out[offset..offset + w as usize];
+        row.fill(0xfff9f9f9);
+        if (y0..y0 + ih).contains(&j) {
+            let (a, b, t) = sample(j - y0, ih, f.h);
+            let read = |x: usize, y: usize| {
+                let off = (y * f.w as usize + x) * 4;
+                u32::from_le_bytes(f.data[off..off + 4].try_into().unwrap())
+            };
+            for (p, &(l, r, u)) in row[x0..x0 + iw].iter_mut().zip(&xs) {
+                *p = blend(
+                    blend(read(l, a), read(r, a), u),
+                    blend(read(l, b), read(r, b), u),
+                    t,
+                ) | 0xff000000;
+            }
+        }
+        let dy = radius - j.min(h as usize - 1 - j) as f32 - 0.5;
+        if dy > 0. {
+            for i in 0..radius.ceil() as usize {
+                let coverage = (radius + 0.5 - (radius - i as f32 - 0.5).hypot(dy)).clamp(0., 1.);
+                for index in [i, w as usize - 1 - i] {
+                    row[index] = ((coverage * 255.) as u32) << 24
+                        | blend(0, row[index], (coverage * 256.) as u32);
+                }
+            }
+        }
+    }
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    let op = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as _,
+        BlendFlags: 0,
+        SourceConstantAlpha: alpha,
+        AlphaFormat: AC_SRC_ALPHA as _,
+    };
+    let ok = UpdateLayeredWindow(
+        hwnd,
+        null_mut(),
+        &POINT {
+            x: x - PAD,
+            y: y - PAD,
+        },
+        &size,
+        dc,
+        &POINT { x: 0, y: 0 },
+        0,
+        &op,
+        ULW_ALPHA,
+    );
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    ok != 0
 }
 
 pub unsafe fn present(
@@ -353,7 +480,10 @@ pub unsafe fn present(
     let ok = UpdateLayeredWindow(
         hwnd,
         null_mut(),
-        std::ptr::null(),
+        decor
+            .origin
+            .as_ref()
+            .map_or(std::ptr::null(), |p| p as *const POINT),
         &size,
         dc,
         &POINT { x: 0, y: 0 },
@@ -370,6 +500,23 @@ pub unsafe fn present(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn close_mark_is_centered_at_all_scales() {
+        for s in [1., 1.25, 1.5, 1.75, 2., 2.5] {
+            let mut out = vec![0; 100 * 100];
+            close_button(&mut out, 100, s);
+            let start = (PAD - (14. * s).round() as i32) as usize;
+            let size = (18. * s).round() as usize;
+            let p = |x: usize, y: usize| out[(start + y) * 100 + start + x];
+            for y in 0..size {
+                for x in 0..size {
+                    assert_eq!(p(x, y), p(size - 1 - x, y));
+                    assert_eq!(p(x, y), p(y, x));
+                }
+            }
+            assert_eq!(p(size / 2, size / 2), 0xffffffff);
+        }
+    }
     #[test]
     fn hover_reentry_is_continuous() {
         let start = Instant::now();

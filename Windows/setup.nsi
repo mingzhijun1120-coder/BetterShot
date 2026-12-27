@@ -7,11 +7,11 @@ InstallDir "$LOCALAPPDATA\Programs\BetterShot"
 RequestExecutionLevel user
 Icon "BetterShot.ico"
 UninstallIcon "BetterShot.ico"
-VIProductVersion "0.2.7.0"
+VIProductVersion "0.2.8.0"
 VIAddVersionKey "ProductName" "BetterShot"
 VIAddVersionKey "FileDescription" "BetterShot Windows Setup"
 VIAddVersionKey "LegalCopyright" "Justin Zhou"
-VIAddVersionKey "FileVersion" "0.2.7"
+VIAddVersionKey "FileVersion" "0.2.8"
 Page directory
 Page instfiles
 UninstPage uninstConfirm
@@ -27,7 +27,7 @@ Section
   ${If} ${Errors}
   CreateShortcut "$SMPROGRAMS\BetterShot.lnk" "$INSTDIR\BetterShot.exe"
   WriteRegStr HKCU "${UNKEY}" "DisplayName" "BetterShot"
-  WriteRegStr HKCU "${UNKEY}" "DisplayVersion" "0.2.7"
+  WriteRegStr HKCU "${UNKEY}" "DisplayVersion" "0.2.8"
   WriteRegStr HKCU "${UNKEY}" "Publisher" "Justin Zhou"
   WriteRegStr HKCU "${UNKEY}" "DisplayIcon" "$INSTDIR\BetterShot.exe"
   WriteRegStr HKCU "${UNKEY}" "UninstallString" '"$INSTDIR\Uninstall-BetterShot.exe"'
