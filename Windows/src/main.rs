@@ -521,18 +521,9 @@ impl Card {
         DeleteDC(mem);
     }
     fn save(&mut self, dest: &Path) -> std::io::Result<()> {
-        if let Some(original) = self.backing.take() {
-            if original.is_file()
-                && fs::read(&original)
-                    .ok()
-                    .zip(fs::read(&self.path).ok())
-                    .is_some_and(|(a, b)| a == b)
-            {
-                fs::remove_file(&self.path)?;
-                self.path = original;
-                self.saved = true;
-                return Ok(());
-            }
+        if self.path.parent() == Some(dest) && self.path.is_file() {
+            self.saved = true;
+            return Ok(());
         }
         if self.saved && self.path.is_file() {
             return Ok(());
@@ -557,7 +548,22 @@ impl Card {
             return;
         }
         if delete {
-            if recycle(&self.path).is_err() {
+            // A restored card references an existing original. Recycle only a copy.
+            let target = if self.backing.is_some() {
+                match stage_capture(&self.f, dest, millis()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        warn(&format!("创建回收副本失败。{e}"));
+                        return;
+                    }
+                }
+            } else {
+                self.path.clone()
+            };
+            if recycle(&target).is_err() {
+                if self.backing.is_some() {
+                    let _ = fs::remove_file(target);
+                }
                 warn("无法移到回收站");
                 return;
             }
@@ -700,13 +706,11 @@ struct App {
     offset: usize,
     page: usize,
 }
-fn stage_capture(f: &Frame, root: &Path, dest: &Path, first: u128) -> std::io::Result<PathBuf> {
+fn stage_capture(f: &Frame, dest: &Path, first: u128) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(dest)?;
     for id in first..first.saturating_add(1024) {
         let name = format!("BetterShot-{id}.png");
-        if dest.join(&name).is_file() {
-            continue;
-        }
-        let path = root.join(name);
+        let path = dest.join(name);
         match f.save(&path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -720,7 +724,7 @@ fn stage_capture(f: &Frame, root: &Path, dest: &Path, first: u128) -> std::io::R
 }
 impl App {
     unsafe fn add(&mut self, f: Frame, p: POINT) {
-        let path = match stage_capture(&f, &self.root, &self.dest, millis()) {
+        let path = match stage_capture(&f, &self.dest, millis()) {
             Ok(path) => path,
             Err(e) => {
                 warn(&e.to_string());
@@ -764,22 +768,8 @@ impl App {
                 }
                 continue;
             };
-            let path = self.root.join(source.file_name().unwrap());
-            let copied = (|| -> std::io::Result<()> {
-                let mut src = fs::File::open(&source)?;
-                let mut out = fs::File::create_new(&path)?;
-                if let Err(e) = std::io::copy(&mut src, &mut out).and_then(|_| out.sync_all()) {
-                    drop(out);
-                    let _ = fs::remove_file(&path);
-                    return Err(e);
-                }
-                Ok(())
-            })();
-            if copied.is_err() {
-                failed.push(source);
-                continue;
-            }
-            let mut c = Card::new(f, path, self.anchor);
+            let mut c = Card::new(f, source.clone(), self.anchor);
+            c.saved = true;
             c.backing = Some(source);
             self.cards.insert(0, c);
         }
@@ -1346,7 +1336,7 @@ unsafe fn run() {
     let root = if test {
         std::env::temp_dir().join(format!("BetterShot-test-{}", millis()))
     } else {
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("BetterShot")
+        PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("BetterShot")
     };
     if (if test {
         fs::create_dir(&root)
@@ -1373,6 +1363,22 @@ unsafe fn run() {
     RegisterClassW(&wc);
     let owner = window(0);
     assert!(!owner.is_null());
+    if !test {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            let legacy = PathBuf::from(base).join("BetterShot");
+            for name in ["corner", "options", "folder.txt", "hotkey"] {
+                let to = root.join(name);
+                if !to.exists() {
+                    if let Ok(bytes) = fs::read(legacy.join(name)) {
+                        if fs::write(to, bytes).is_err() {
+                            warn("迁移设置失败");
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let prefs = root.join("options");
     let opts = fs::read(&prefs)
         .unwrap_or_default()
@@ -1408,7 +1414,7 @@ unsafe fn run() {
     tray.uCallbackMessage = TRAY;
     tray.hIcon = native::tray_icon(wc.hInstance, owner);
     tray.szTip[..11].copy_from_slice(&wide("BetterShot"));
-    if Shell_NotifyIconW(NIM_ADD, &tray) == 0 {
+    if !test && Shell_NotifyIconW(NIM_ADD, &tray) == 0 {
         assert!(!test);
         warn("托盘初始化失败");
         return;
@@ -1429,7 +1435,7 @@ unsafe fn run() {
         for arg in std::env::args().skip(1) {
             if let Some(id) = arg.strip_prefix("--resume=") {
                 if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && id.len() <= 20 {
-                    let path = app.root.join(format!("BetterShot-{id}.png"));
+                    let path = app.dest.join(format!("BetterShot-{id}.png"));
                     if !app.cards.iter().any(|c| c.path == path) {
                         if let Some(f) = Frame::load_cache(&path) {
                             app.cards.insert(0, Card::new(f, path, app.anchor));
@@ -1699,7 +1705,6 @@ unsafe fn run() {
                         (0, ""),
                         (3, "选择保存文件夹…"),
                         (4, "打开保存文件夹"),
-                        (25, "打开待保存截图目录"),
                         (0, ""),
                         (5, &option(app.g.opts, COPY, "自动拷贝")),
                         (16, &option(app.g.opts, HOVER, "悬停展开")),
@@ -1981,11 +1986,6 @@ unsafe fn run() {
                     warn(&format!("无法打开保存目录 {}\n{e}", app.dest.display()));
                 }
             }
-            25 => {
-                if let Err(e) = open_folder(&app.root) {
-                    warn(&e.to_string());
-                }
-            }
             5 | 16..=19 => {
                 let bit = match action {
                     5 => COPY,
@@ -2067,7 +2067,7 @@ unsafe fn run() {
                 }
                 let base = card.original.as_ref().unwrap_or(&card.f);
                 if let Some((f, layers)) = editor::open(base, false, &card.layers) {
-                    if let Ok(path) = stage_capture(&f, &app.root, &app.dest, millis()) {
+                    if let Ok(path) = stage_capture(&f, &app.dest, millis()) {
                         let c = &mut app.cards[i];
                         if !c.saved {
                             let _ = fs::remove_file(&c.path);
@@ -2225,9 +2225,10 @@ unsafe fn smoke(a: &mut App) {
     let reserved = a.dest.join("BetterShot-1.png");
     fs::write(&reserved, b"reserved").unwrap();
     let f = sample();
-    let first = stage_capture(&f, &a.root, &a.dest, 1).unwrap();
-    let second = stage_capture(&f, &a.root, &a.dest, 1).unwrap();
+    let first = stage_capture(&f, &a.dest, 1).unwrap();
+    let second = stage_capture(&f, &a.dest, 1).unwrap();
     assert_ne!(first, second);
+    assert_eq!(first.parent(), Some(a.dest.as_path()));
     assert_eq!(fs::read(&reserved).unwrap(), b"reserved");
     for path in [first, second, reserved] {
         fs::remove_file(path).unwrap();
@@ -2338,7 +2339,7 @@ unsafe fn smoke(a: &mut App) {
     let newest_path = a.closed[0][1].clone();
     a.restore();
     assert_eq!(a.cards[0].backing.as_ref(), Some(&newest_path));
-    assert!(a.cards[0].path.starts_with(&a.root) && !a.cards[0].path.starts_with(&a.dest));
+    assert_eq!(a.cards[0].path, newest_path);
     let newest = a.cards[0].h;
     a.tick();
     assert_eq!(a.cards.len(), 2);
