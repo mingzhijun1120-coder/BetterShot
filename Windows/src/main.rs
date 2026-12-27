@@ -17,10 +17,8 @@ use windows_sys::{
 };
 mod interaction;
 use interaction::*;
-mod localsend;
 mod native;
 mod popup;
-mod preview;
 mod toolbar;
 use popup::menu;
 mod compositor;
@@ -1485,19 +1483,6 @@ unsafe fn run() {
             break;
         }
 
-        // These windows own their procedures, including their timers and keyboard input.
-        let mut class = [0u16; 64];
-        let n = GetClassNameW(m.hwnd, class.as_mut_ptr(), 64);
-        if n > 0
-            && matches!(
-                String::from_utf16_lossy(&class[..n as usize]).as_str(),
-                "BetterShot.Preview" | "BetterShot.Send"
-            )
-        {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-            continue;
-        }
         let h = m.hwnd;
         let msg = m.message;
         if test {
@@ -1573,14 +1558,14 @@ unsafe fn run() {
                         .iter_mut()
                         .find(|c| c.h == target && c.closing.is_none())
                     {
-                        if !native::preview(&c.path, &c.f) {
+                        if !native::preview(&c.path) {
                             c.zoom = !c.zoom;
                         }
                     }
                 }
             }
             if app.cards.is_empty() {
-                space.update(owner, preview::target_at_cursor());
+                space.update(owner, null_mut());
                 click = None;
                 app.g.auto = false;
             }
@@ -1625,14 +1610,7 @@ unsafe fn run() {
                 } else {
                     app.g.hover
                 };
-                space.update(
-                    owner,
-                    if hover.is_null() {
-                        preview::target_at_cursor()
-                    } else {
-                        hover
-                    },
-                );
+                space.update(owner, hover);
             }
             app.tick();
             if let Some((h, _, t)) = down {
@@ -1663,7 +1641,7 @@ unsafe fn run() {
                         space.suspend(owner);
                         ReleaseCapture();
                         down = None;
-                        c.zoom = !native::preview(&c.path, &c.f);
+                        c.zoom = !native::preview(&c.path);
                         InvalidateRect(h, std::ptr::null(), 0);
                     }
                 }
@@ -1693,11 +1671,6 @@ unsafe fn run() {
         }
         if msg == WM_HOTKEY && m.wParam == 2 {
             let hovered = WindowFromPoint(cursor());
-            if hovered == preview::target_at_cursor() && !hovered.is_null() {
-                space.suspend(owner);
-                preview::close();
-                continue;
-            }
             idx = app
                 .cards
                 .iter()
@@ -2040,9 +2013,7 @@ unsafe fn run() {
                     warn("开机启动设置失败")
                 }
             }
-            20 => {
-                localsend::show(&app.cards[idx.unwrap()].path);
-            }
+            20 => send(&app.cards[idx.unwrap()].path),
             6 => {
                 app.hidden = !app.hidden;
                 app.g.transit = Some(Instant::now());
@@ -2138,7 +2109,7 @@ unsafe fn run() {
             13 => {
                 let c = &mut app.cards[idx.unwrap()];
                 space.suspend(owner);
-                if !native::preview(&c.path, &c.f) {
+                if !native::preview(&c.path) {
                     c.zoom = !c.zoom;
                 }
             }

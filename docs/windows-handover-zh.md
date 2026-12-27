@@ -1,6 +1,6 @@
 # BetterShot Windows 项目交接报告
 
-面向 Mac 端 Codex。整理日期 2026-12-27。当前 Windows 版本 0.3.0。历史记录保留此前各阶段的方案与反馈。依据本聊天、Windows 源码、Git 历史及 docs/windows.md。Mac 对照基线为 main 0871930，版本 1.1.0。本文只记录状态，不修改功能。
+面向 Mac 端 Codex。整理日期 2026-12-27。范围为 Windows 开发分支截至 fb96043，Windows 版本 0.2.10。依据本聊天、Windows 源码、Git 历史及 docs/windows.md。Mac 对照基线为 main 0871930，版本 1.1.0。本文只记录状态，不修改功能。
 
 ## 1. 初始任务
 
@@ -40,50 +40,52 @@ Windows 11 x64，Rust 2021，x86_64-pc-windows-gnu。windows-sys 0.59 提供 Win
 - Windows/setup.nsi 安装卸载，verify.ps1 回归脚本，README.md 使用说明。
 - docs/windows.md 按版本记录测试，本文为交接汇总。Sources/、Resources/、build.sh、install.sh 属于 Mac 项目，保持独立。
 
-新增 preview.rs 管理内置预览窗口，localsend.rs 绘制设备窗口，localsend_net.rs 负责发现及传输。新增 serde_json、sha2、native-tls、socket2、uuid 依赖。Windows 的 TLS 由系统 Schannel 提供。
-
 ## 4. 当前操作
 
 - 托盘左键打开菜单，右键选区。默认 Ctrl+Shift+S，可切换 A/Q/X。选区拖动确认，单击空白处或 Esc 取消。系统 Win+Shift+S 保留，只接收可识别截图进程的位图，按序号、所有者、内容去重。
 - 截图飞入边缘，最新图优先。单击堆叠展开，单击卡片收起，堆叠滚轮循环翻页。展开时滚轮可查看溢出图片。悬停放大 1.025 倍，周期 800 ms、幅度 0.025 rad。堆叠拖动加快至 240 ms 周期，松手吸附换角。屏幕边缘外滑达到约 45 逻辑像素后松手保存，拖回取消。
-- 展开卡片长按、悬停空格或右键预览打开 BetterShot 内置图片窗口。再次在卡片或预览上按空格关闭，双击预览可激活前台，滚轮缩放，拖动平移，右键或 Esc 关闭。窗口首次显示不主动抢焦点。堆叠长按向内拖出最新文件。卡片拖入支持文件的应用，使用 Shell 拖放和等比预览。
+- 展开卡片长按预览，悬停空格或右键快速预览调用 QuickLook。缺少 QuickLook 时回退内置放大。再次空格交给 QuickLook。堆叠长按向内拖出最新文件。卡片拖入支持文件的应用，使用 Shell 拖放和等比预览。
 - 红色 × 保存关闭，右键可打开、定位、复制、标注、OCR、对照、LocalSend、预览、钉图、关闭保存、移入回收站、关闭全部和恢复关闭记录。删除使用回收站，原位缩小淡出后补位。默认保存到 Windows 图片目录下 BetterShot，可改目录并打开待保存目录。
 - 双击标注，矩形、椭圆、线、箭头、画笔、文字、马赛克、纯色遮挡、移动、笔画橡皮和局部橡皮。八色，2/4/8 线宽，Ctrl+Z 撤销，Ctrl+Y 或 Ctrl+Shift+Z 重做。文字可再次点击编辑。完成导出 PNG，进程内保留图层，关闭恢复后只有扁平图。
 - 双图对照左侧固定，底栏或左右键选右图，T 联动，Tab 切换操作侧，滚轮缩放、拖动平移、0 复位、Esc 返回。钉图独立拖动，Ctrl+滚轮调整透明度。
-- 悬停按 Alt 切换当前卡片的发送入口，再按或移出取消。点击入口或右键选择 LocalSend 后打开内建设备窗口，选择设备并点击发送才上传。窗口显示发现、选择、进度、成功、失败与取消状态。发送端无需安装 LocalSend。
-- 托盘可自动拷贝、悬停展开、双 Ctrl 截图、游戏模式、登录启动、隐藏或显示全部、展开或收起、关闭全部和恢复。悬停 450 ms 展开，离开 1200 ms 或点击外部收起，手动展开保持。全屏前台隐藏卡片，退出恢复。
+- 托盘可自动拷贝、悬停展开、双 Ctrl 截图、游戏模式、登录启动、隐藏/显示全部、展开/收起、关闭全部和恢复。悬停 450 ms 展开，离开 1200 ms 或点击外部收起，手动展开保持。全屏前台隐藏卡片，退出恢复。LocalSend 先打开本机客户端，用户选设备后发送。
 
 ## 5. Mac 差异
 
-Mac 使用 Swift、AppKit、Core Animation、系统符号和 Quick Look 框架。Windows 使用 Win32 分层窗口、CPU 合成、Direct2D、GDI。预览由本程序绘制，已移除 QuickLook 进程和私有管道。菜单、字体、阴影和工具栏仍为近似实现，未完成双机逐帧验收。Windows 对照为独立双栏窗口。系统权限、剪贴板、拖放、路径和全屏判定存在平台差异。
+Mac 使用 Swift、AppKit、Core Animation、系统符号和 Quick Look 框架。Windows 使用 Win32 分层窗口、CPU 合成、Direct2D、GDI 和外部 QuickLook。动画曲线和尺寸参考源码，阴影和字体为近似实现。菜单和标注工具栏模拟 Mac 视觉，符号手绘，系统主题与原生控件行为仍有差异。Windows 对照采用独立双栏窗口，预览依赖 QuickLook 或内置回退。Mac 与 Windows 的系统权限、剪贴板、拖放、文件路径及全屏判定不同。未完成 Mac 真机并排逐帧验收。
 
 ## 6. 未完成与风险
 
-- LocalSend 按官方 v2 协议实现 IPv4 组播发现、注册响应、准备、上传和取消。HTTPS 在发送 HTTP 数据前校验证书 SHA-256 指纹。HTTP 设备标明未加密。组播信息本身未认证，用户应核对设备及网络。协议参考 https://github.com/localsend/protocol 。
-- 防火墙可能要求允许局域网访问。当前不扫描整个子网，组播受隔离时无法发现。需要 PIN 的接收端会提示失败，尚无 PIN 输入。没有真实 LocalSend 接收设备完成端到端验收。
-- 预览使用 Win32/GDI 绘制，放大时由系统拉伸。超大图会复制帧，需继续评估内存。混合 DPI、多屏、第三方拖放、全屏游戏、系统截图来源、中文输入法与登录启动仍需专项验证。
-- 12 图动画在高负载下可能掉帧。关闭记录仅进程内有效，重启后不保留编辑图层及钉图位置。未签名，未公开发布。
+- 混合 DPI 多屏、第三方应用拖放显示、真实系统截图来源变化、中文输入法候选、全屏游戏、LocalSend 实际传输、开机启动仍需专项验证。
+- QuickLook 4.1.1 管道协议属于内部接口。之前空连接导致 QuickLook 异常，已恢复。当前验证服务端身份并发送完整请求，失败回退命令行。安装版本变化需重测。
+- 12 图动画偶发超过 16.7 ms，负载高时仍可能掉帧。无完整 GPU 合成器。长按预览有手势等待。
+- 关闭记录仅进程内，重启不能恢复编辑图层、撤销历史及原钉图位置。异常退出可从缓存 PNG 找回。历史缓存与磁盘清理需继续审查。
+- 资源管理器投放已测，第三方应用接收仍需实测。Windows 版本尚未代码签名或公开发布。
 
 ## 7. 测试证据
 
-0.3.0 在 Windows 真机执行 cargo fmt、Clippy（所有目标，警告视为错误）、31 项 release 测试、release 构建和 verify.ps1 桌面自测，均通过。新增预览窗口打开、缩放、再次打开关闭测试，设备窗口无选择时打开关闭测试，协议模拟接收端准备及上传测试、分块响应测试，以及本机临时自签名证书 TLS 指纹匹配和不匹配测试。测试只使用合成数据。
+当前 0.2.10 有 24 项常规单测通过，另有 1 项需 QuickLook 和交互桌面的忽略测试，已单独执行通过。cargo fmt、Clippy、release 构建、verify.ps1 桌面自测通过。NSIS 隔离安装、卸载退出码 0，安装和便携主程序哈希匹配且各自桌面自测通过。
 
-NSIS /S /CHECK 隔离安装和卸载退出码均为 0，安装版和便携版主程序哈希与构建一致，两者桌面自测退出码均为 0。尚未验证真实 LocalSend 手机或电脑接收、跨网络发现、真实防火墙提示、预览双击焦点和混合 DPI 视觉效果。历史测试见 docs/windows.md。
+历史真机使用隔离合成图测试过四角换位、收放、菜单、关闭保存、恢复、标注矩形及撤销重做、目录定位、选区拖动。PNG 像素测试覆盖非对称色块。Shell IDropTarget 实测复制到临时目录。QuickLook 实测打开及关闭匹配文件窗口。截图和测试图未提交。未验证项见第 6 节。详细逐版记录见 docs/windows.md。
 
 ## 8. 性能
 
-本版尚未做受控内存、CPU、冷启动和预览延迟测量。旧版 0.2.10 曾测得工作集约 74.7 MiB、私有内存约 83.7 MiB，QuickLook 常驻调用 193/210 ms，不能作为本版数据。
+本机 Windows 11 家庭版 10.0.26300，AMD Ryzen 9 8945HX。现场读取运行中 0.2.10 工作集约 74.7 MiB，私有内存约 83.7 MiB，累计 CPU 48.22 秒。累计 CPU 不能代表瞬时占用，未做受控空闲 CPU 采样或冷启动计时，暂无可引用的启动速度数据。
+
+12 图收放一次测得更新间隔中位 12.8 ms、P95 17.8 ms、最大 20.1 ms。为 DWM 同步与布局绘制间隔，不能代表所有屏幕呈现帧率。QuickLook 同图旧调用 1212 ms，新常驻调用 193、210 ms，计时至匹配窗口可见，未包含按键时间。
+
+0.2.10 本地 exe 1,873,408 字节，安装包 1,014,004 字节，便携 ZIP 872,670 字节。以上为本机构建文件大小。
 
 ## 9. Git 与发布
 
-仓库 https://github.com/mingzhijun1120-coder/BetterShot ，开发分支 windows-dev。开发基线 4bbb5b3。当前修改随本次提交同步，提交号以分支记录为准。main 和已有 Release 未修改，未公开发布 Windows Release。构建产物和截图不提交。
+仓库 https://github.com/mingzhijun1120-coder/BetterShot 。分支 windows-dev，交接前最新提交 fb96043a6a809b8528841004070ccac883422e23，作者 Justin Zhou。交接前 git status 显示与 origin/windows-dev 一致，无未提交修改。本文提交后以 GitHub 分支最新提交为准。Mac main 基线 0871930，已有标签 v1.0.0、v1.1.0。Windows 仅本地打包，未公开发 Release，未修改 main。
 
 ## 10. 文件位置
 
-Windows/target/release/BetterShot.exe 为主程序，Windows/target/BetterShot-Setup.exe 为安装版，Windows/target/BetterShot-Portable.zip 为便携版。本地交付副本位于工作区 outputs/0.3.0/，含 SHA256SUMS.txt。默认安装到 %LOCALAPPDATA%/Programs/BetterShot，配置和待保存截图仍在 %LOCALAPPDATA%/BetterShot。
+工作区下 work/bs/Windows，构建输出 work/bs/Windows/target/release/BetterShot.exe，安装包 target/BetterShot-Setup.exe，便携包 target/BetterShot-Portable.zip。交付副本在工作区 outputs/0.2.10/ 下，含上述三文件及 SHA256SUMS.txt。outputs 根目录保留较早版本文件，使用版本子目录确认版本。安装默认目录为 %LOCALAPPDATA%/Programs/BetterShot。配置和待保存 PNG 在 %LOCALAPPDATA%/BetterShot。具体本机路径不纳入 Git。
 
-本机主程序 2,288,640 字节，安装包 1,209,008 字节，便携 ZIP 1,069,327 字节。
+## 11. 下一阶段与待决定
 
-## 11. 下一阶段
+建议优先做真实多屏混合 DPI、第三方拖放、系统截图剪贴板、长时间内存和 CPU 采样、冷启动计时，以及 Mac 双机视觉验收。补充 QuickLook 升级兼容测试和失败回退测试。评估将编辑图层持久化及 GPU 合成，先测量再决定投入。
 
-优先用真实 LocalSend 接收端验证发现、接受、拒绝、取消和跨设备传输，测量内置预览冷启动及连续切换延迟。随后完成 Mac 并排视觉验收和混合 DPI 测试。可由用户决定是否增加 PIN 输入、手动输入设备地址、跨重启编辑图层和代码签名。公开发布仍需另行决定。
+需要用户决定 Windows 是否必须完全复刻 Mac 标注窗口、是否接受 QuickLook 作为可选外部依赖、是否需要跨重启恢复可编辑图层，以及何时进行签名和公开发布。当前继续保持本地预览与开发分支流程。
