@@ -1,4 +1,5 @@
 use super::*;
+use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
 
 // QuickLook can show a non-activating tool window. Match only the preview
 // for this exact screenshot. Do not change focus if the user has already moved on.
@@ -30,7 +31,80 @@ unsafe fn matching_preview(name: &str) -> HWND {
     EnumWindows(Some(matches), (&mut q as *mut Match) as isize);
     q.found
 }
+// QuickLook 4.x's resident viewer reads one UTF-8 line per connection.
+// Prepare the entire request before connecting. Never probe with an empty connection.
+fn notify_viewer(path: &Path, closing: bool) -> bool {
+    use std::io::Write;
+    use windows_sys::Win32::Security::{Authorization::ConvertSidToStringSidW, *};
+    let Some(path) = path.to_str() else {
+        return false;
+    };
+    if path.contains(['|', '\r', '\n']) {
+        return false;
+    }
+    let msg = if closing {
+        "QuickLook.App.PipeMessages.Close||\r\n".to_owned()
+    } else {
+        format!("QuickLook.App.PipeMessages.Toggle|{path}|/top\r\n")
+    };
+    let sid = unsafe {
+        let mut token = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut data = [0usize; 64];
+        let mut len = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            data.as_mut_ptr().cast(),
+            std::mem::size_of_val(&data) as u32,
+            &mut len,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return false;
+        }
+        let mut text = null_mut();
+        if ConvertSidToStringSidW((*data.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text) == 0 {
+            return false;
+        }
+        let sid = windows::core::PCWSTR(text).to_string();
+        LocalFree(text.cast());
+        let Ok(s) = sid else {
+            return false;
+        };
+        s
+    };
+    let pipe = format!(r"\\.\pipe\QuickLook.App.Pipe.{sid}");
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    let Ok(mut f) = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+        .open(pipe)
+    else {
+        return false;
+    };
+    let mut pid = 0;
+    unsafe {
+        if windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId(
+            f.as_raw_handle(),
+            &mut pid,
+        ) == 0
+            || !quicklook_process(pid)
+        {
+            let _ = f.write_all(b"\r\n");
+            return false;
+        }
+        AllowSetForegroundWindow(pid);
+    }
+    f.write_all(msg.as_bytes()).is_ok()
+}
+
 pub fn preview(path: &Path) -> bool {
+    launch(path, true)
+}
+fn launch(path: &Path, resident: bool) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
         return false;
     };
@@ -54,11 +128,11 @@ pub fn preview(path: &Path) -> bool {
         if !closing {
             cmd.arg("/top");
         }
-        if cmd.spawn().is_ok() {
+        if (resident && notify_viewer(path, closing)) || cmd.spawn().is_ok() {
             if !closing {
                 std::thread::spawn(move || unsafe {
                     for _ in 0..40 {
-                        std::thread::sleep(std::time::Duration::from_millis(75));
+                        std::thread::sleep(std::time::Duration::from_millis(25));
                         if preview_foreground() || GetForegroundWindow() as usize != initial {
                             break;
                         }
@@ -187,4 +261,33 @@ pub unsafe fn tray_icon(module: HINSTANCE, owner: HWND) -> HICON {
     } else {
         icon
     }
+}
+
+#[test]
+#[ignore = "requires QuickLook running on an interactive desktop"]
+fn preview_latency() {
+    let name = format!("BetterShot-test-{}.png", millis());
+    let path = std::env::temp_dir().join(&name);
+    sample().save(&path).unwrap();
+    for direct in [false, true, true] {
+        let start = Instant::now();
+        assert!(launch(&path, direct));
+        while unsafe { matching_preview(&name).is_null() } {
+            assert!(start.elapsed().as_secs() < 6);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        eprintln!(
+            "resident={direct} visible={}ms",
+            start.elapsed().as_millis()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert!(notify_viewer(&path, true));
+        let close = Instant::now();
+        while unsafe { !matching_preview(&name).is_null() } {
+            assert!(close.elapsed().as_secs() < 4);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    fs::remove_file(path).unwrap();
 }

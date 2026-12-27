@@ -1,4 +1,4 @@
-# BetterShot 0.2.9 · Windows 11 x64 预览版
+# BetterShot 0.2.10 · Windows 11 x64 预览版
 
 Justin Zhou
 

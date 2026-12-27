@@ -1457,7 +1457,7 @@ unsafe fn run() {
     let mut m: MSG = zeroed();
     let mut down: Option<(HWND, POINT, Instant)> = None;
     let mut space = native::Space::default();
-    let mut space_preview: Option<(HWND, Instant)> = None;
+    let mut space_preview: Option<HWND> = None;
     let mut click: Option<Instant> = None;
     let mut flick = false;
     let mut moved = false;
@@ -1549,8 +1549,8 @@ unsafe fn run() {
             if msg != WM_TIMER {
                 continue;
             }
-            if let Some((target, t)) = space_preview {
-                if GetAsyncKeyState(VK_SPACE as _) >= 0 && t.elapsed().as_millis() >= 80 {
+            if let Some(target) = space_preview {
+                if GetAsyncKeyState(VK_SPACE as _) >= 0 {
                     space_preview = None;
                     space.suspend(owner);
                     if let Some(c) = app
@@ -1681,7 +1681,7 @@ unsafe fn run() {
             if !app.expanded && !app.cards[idx.unwrap()].pin {
                 idx = app.cards.iter().position(|c| c.front).or(idx);
             }
-            space_preview = Some((app.cards[idx.unwrap()].h, Instant::now()));
+            space_preview = Some(app.cards[idx.unwrap()].h);
             continue;
         } else if msg == WM_HOTKEY && app.g.opts & GAME == 0 {
             action = 1
